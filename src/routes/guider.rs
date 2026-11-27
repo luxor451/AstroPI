@@ -2,6 +2,10 @@ use actix_web::{get, post, web, HttpResponse, Responder};
 use serde::{Deserialize, Serialize};
 
 use crate::phd2_client::Phd2Status;
+use crate::phd2_config::{
+    apply_indi_v4l2_device, list_v4l2_devices, read_phd2_profile, write_phd2_profile,
+    Phd2ProfileConfig,
+};
 use crate::state::{AppState, GuideSettings};
 
 #[derive(Serialize)]
@@ -253,4 +257,105 @@ pub async fn guider_restart_phd2(data: web::Data<AppState>) -> impl Responder {
         Ok(Err(e)) => HttpResponse::InternalServerError().body(e),
         Err(e) => HttpResponse::InternalServerError().body(format!("Restart task panicked: {e}")),
     }
+}
+
+#[get("/guider/v4l2_devices")]
+pub async fn guider_v4l2_devices() -> impl Responder {
+    match tokio::task::spawn_blocking(list_v4l2_devices).await {
+        Ok(devices) => HttpResponse::Ok().json(devices),
+        Err(e) => HttpResponse::InternalServerError().body(format!("Failed to list V4L2 devices: {e}")),
+    }
+}
+
+#[get("/guider/profile")]
+pub async fn guider_profile() -> impl Responder {
+    match tokio::task::spawn_blocking(read_phd2_profile).await {
+        Ok(cfg) => HttpResponse::Ok().json(cfg),
+        Err(e) => HttpResponse::InternalServerError().body(format!("Failed to read PHD2 profile: {e}")),
+    }
+}
+
+#[post("/guider/profile")]
+pub async fn guider_profile_save(
+    payload: web::Json<Phd2ProfileConfig>,
+    data: web::Data<AppState>,
+) -> impl Responder {
+    let cfg = payload.into_inner();
+
+    // 1. Stop PHD2 cleanly BEFORE writing ~/.PHDGuidingV2 so PHD2 shutdown cannot overwrite it.
+    let stop_res = tokio::task::spawn_blocking(|| {
+        let _ = std::process::Command::new("sudo")
+            .args(["-n", "systemctl", "stop", "phd2-headless"])
+            .output();
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", "phd2"])
+            .output();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+    })
+    .await;
+
+    if let Err(e) = stop_res {
+        return HttpResponse::InternalServerError().body(format!("Failed to stop PHD2: {e}"));
+    }
+
+    // 2. Write ~/.PHDGuidingV2 and ~/.indi/V4L2 CCD_config.xml.
+    let cfg_for_write = cfg.clone();
+    let write_res = tokio::task::spawn_blocking(move || write_phd2_profile(&cfg_for_write)).await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return HttpResponse::InternalServerError().body(e),
+        Err(e) => {
+            return HttpResponse::InternalServerError()
+                .body(format!("Profile write task panicked: {e}"))
+        }
+    }
+
+    // 3. Best-effort live INDI DEVICE_PORT update if video_device is set.
+    if !cfg.video_device.trim().is_empty() {
+        apply_indi_v4l2_device(
+            &cfg.indi_host,
+            cfg.indi_port,
+            &cfg.indi_camera,
+            &cfg.video_device,
+        )
+        .await;
+    }
+
+    // 4. Start PHD2 again (systemd service, falling back to detached xvfb-run).
+    let start_res = tokio::task::spawn_blocking(|| -> Result<(), String> {
+        let sys_out = std::process::Command::new("sudo")
+            .args(["-n", "systemctl", "start", "phd2-headless"])
+            .output();
+        if let Ok(out) = sys_out {
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+
+        std::process::Command::new("xvfb-run")
+            .args([
+                "--auto-servernum",
+                "--server-args=-screen 0 1024x768x24",
+                "phd2",
+            ])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to start headless PHD2: {e}"))
+    })
+    .await;
+
+    match start_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return HttpResponse::InternalServerError().body(e),
+        Err(e) => {
+            return HttpResponse::InternalServerError()
+                .body(format!("PHD2 start task panicked: {e}"))
+        }
+    }
+
+    // 5. Broadcast SSE notification and return saved config.
+    let _ = data
+        .event_sender
+        .send("PHD2 equipment profile saved and restarted.".to_string());
+    HttpResponse::Ok().json(cfg)
 }
