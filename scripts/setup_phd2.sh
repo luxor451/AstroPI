@@ -5,14 +5,52 @@
 set -euo pipefail
 
 CURRENT_USER="${SUDO_USER:-$(whoami)}"
+USER_HOME=$(eval echo "~$CURRENT_USER")
 
 echo "================================================"
 echo "  AstroPI Headless PHD2 Setup"
 echo "================================================"
 
-echo "[1/5] Installing phd2, xvfb, and v4l-utils..."
+echo "[1/5] Installing xvfb, v4l-utils, and PHD2..."
 sudo apt update
-sudo apt install -y phd2 xvfb v4l-utils
+sudo apt install -y xvfb v4l-utils
+
+if ! command -v phd2 >/dev/null 2>&1; then
+    if apt-cache show phd2 >/dev/null 2>&1; then
+        sudo apt install -y phd2
+    else
+        echo "  'phd2' apt package not available on this distro; building from source..."
+        sudo apt install -y --no-install-recommends \
+            build-essential \
+            git \
+            cmake \
+            pkg-config \
+            gettext \
+            libwxgtk3.2-dev \
+            wx-common \
+            libindi-dev \
+            libnova-dev \
+            libcfitsio-dev \
+            zlib1g-dev \
+            libcurl4-gnutls-dev \
+            libusb-1.0-0-dev \
+            libudev-dev \
+            libv4l-dev \
+            libeigen3-dev
+
+        rm -rf "$USER_HOME/phd2-src"
+        git clone --depth 1 https://github.com/OpenPHDGuiding/phd2.git "$USER_HOME/phd2-src"
+        cmake -S "$USER_HOME/phd2-src" -B "$USER_HOME/phd2-src/build" -DCMAKE_BUILD_TYPE=Release
+        JOBS=$(nproc)
+        [ "$JOBS" -gt 4 ] && JOBS=4
+        cmake --build "$USER_HOME/phd2-src/build" -j"$JOBS"
+        sudo cmake --install "$USER_HOME/phd2-src/build"
+        sudo ldconfig
+    fi
+fi
+
+PHD2_BIN=$(command -v phd2)
+echo "  PHD2 binary: $PHD2_BIN"
 
 echo "[2/5] Adding $CURRENT_USER to video and dialout groups..."
 sudo usermod -aG video,dialout "$CURRENT_USER"
@@ -31,7 +69,7 @@ Wants=astropi.service
 [Service]
 Type=simple
 User=$CURRENT_USER
-ExecStart=/usr/bin/xvfb-run --auto-servernum --server-args=\"-screen 0 1024x768x24\" /usr/bin/phd2
+ExecStart=/usr/bin/xvfb-run --auto-servernum --server-args=\"-screen 0 1024x768x24\" $PHD2_BIN
 Restart=on-failure
 RestartSec=5
 
@@ -57,7 +95,7 @@ echo "================================================"
 echo "  PHD2 headless service installed & enabled!"
 echo ""
 echo "  One-time equipment profile setup (required before first start):"
-echo "  1. Ensure astropi (indiserver) is running, then run over SSH X11 (or VNC):"
+echo "  1. Ensure astropi (indiserver) is running, then run from your PC:"
 echo "       ssh -X $CURRENT_USER@192.168.0.100 phd2"
 echo "  2. Create a profile in the New Profile Wizard:"
 echo "       - Camera: INDI Camera -> Host localhost, Port 7624, Driver 'V4L2 CCD'"
@@ -65,6 +103,6 @@ echo "         Select your Microdia /dev/videoX device."
 echo "         Pixel size: 2.9 um (IMX290) or 3.75 um (AR0130), Focal length: ~182 mm."
 echo "       - Mount:  INDI Mount  -> Host localhost, Port 7624, Driver 'EQMod Mount'"
 echo "  3. Enable 'Tools -> Enable Server' in PHD2, then close PHD2."
-echo "  4. Reboot (so video/dialout groups take effect) or start now:"
-echo "       sudo systemctl start phd2-headless"
+echo "  4. Reboot (so video/dialout groups take effect):"
+echo "       sudo reboot"
 echo "================================================"
