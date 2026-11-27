@@ -115,7 +115,7 @@ INDIhost=localhost
 INDIport=7624
 INDIcam=V4L2 CCD
 INDIcam_ccd=0
-INDIcam_forcevideo=0
+INDIcam_forcevideo=1
 INDIcam_forceexposure=0
 INDImount=EQMod Mount
 EOF

@@ -557,11 +557,16 @@ pub fn write_phd2_profile(cfg: &Phd2ProfileConfig) -> Result<(), String> {
         "INDIcam_ccd",
         "0".to_string(),
     );
+    let force_video = if cfg.indi_camera.to_ascii_lowercase().contains("v4l2") {
+        "1"
+    } else {
+        "0"
+    };
     upsert_ini_key(
         &mut sections,
         "profile/1/indi",
         "INDIcam_forcevideo",
-        "0".to_string(),
+        force_video.to_string(),
     );
     upsert_ini_key(
         &mut sections,

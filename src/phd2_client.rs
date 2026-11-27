@@ -535,7 +535,9 @@ impl Phd2Client {
                     .send(format!("PHD2 calibration failed: {reason}"));
             }
             "StarSelected" => {
-                self.inner.status.write().await.app_state = "Selected".to_string();
+                let mut st = self.inner.status.write().await;
+                st.app_state = "Selected".to_string();
+                st.last_error = None;
             }
             "StarLost" => {
                 let reason = val
