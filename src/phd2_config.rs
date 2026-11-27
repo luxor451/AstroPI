@@ -58,6 +58,32 @@ fn is_non_camera_device(value: &str) -> bool {
     NON_CAMERA_PATTERNS.iter().any(|pat| lower.contains(pat))
 }
 
+fn is_video_capture_node(path: &str, by_id: Option<&str>) -> bool {
+    if let Ok(output) = std::process::Command::new("v4l2-ctl")
+        .args([&format!("--device={path}"), "--all"])
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(idx) = stdout.find("Device Caps") {
+                return stdout[idx..].contains("Video Capture");
+            }
+            return stdout.contains("Video Capture");
+        }
+    }
+
+    // Fallback when v4l2-ctl is unavailable: skip UVC metadata nodes (-video-index1..3).
+    if let Some(link) = by_id {
+        if link.contains("-video-index1")
+            || link.contains("-video-index2")
+            || link.contains("-video-index3")
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn parse_v4l2_ctl_devices() -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Ok(output) = std::process::Command::new("v4l2-ctl")
@@ -165,6 +191,7 @@ pub fn list_v4l2_devices() -> Vec<V4l2Device> {
         if is_non_camera_device(&canonical_path)
             || is_non_camera_device(&by_id_path)
             || is_non_camera_device(&name)
+            || !is_video_capture_node(&canonical_path, Some(&by_id_path))
         {
             continue;
         }
@@ -200,7 +227,10 @@ pub fn list_v4l2_devices() -> Vec<V4l2Device> {
             let Some(name) = ctl_names.get(&path) else {
                 continue;
             };
-            if is_non_camera_device(&path) || is_non_camera_device(name) {
+            if is_non_camera_device(&path)
+                || is_non_camera_device(name)
+                || !is_video_capture_node(&path, None)
+            {
                 continue;
             }
             seen_paths.insert(path.clone());
@@ -590,7 +620,7 @@ pub fn write_phd2_profile(cfg: &Phd2ProfileConfig) -> Result<(), String> {
             .ok_or_else(|| "HOME environment variable is not set".to_string())?;
         let escaped_dev = xml_escape(trimmed_video);
         let xml_content = format!(
-            "<INDIDriver>\n  <newTextVector device=\"V4L2 CCD\" name=\"DEVICE_PORT\">\n    <oneText name=\"PORT\">{escaped_dev}</oneText>\n  </newTextVector>\n</INDIDriver>\n"
+            "<INDIDriver>\n  <newTextVector device=\"V4L2 CCD\" name=\"DEVICE_PORT\">\n    <oneText name=\"PORT\">{escaped_dev}</oneText>\n  </newTextVector>\n  <newSwitchVector device=\"V4L2 CCD\" name=\"CCD_CAPTURE_FORMAT\">\n    <oneSwitch name=\"INDI_MONO\">On</oneSwitch>\n    <oneSwitch name=\"INDI_RGB\">Off</oneSwitch>\n  </newSwitchVector>\n  <newSwitchVector device=\"V4L2 CCD\" name=\"V4L2_FORMAT\">\n    <oneSwitch name=\"YUYV 4:2:2\">On</oneSwitch>\n    <oneSwitch name=\"Motion-JPEG\">Off</oneSwitch>\n  </newSwitchVector>\n  <newSwitchVector device=\"V4L2 CCD\" name=\"CCD_STREAM_ENCODER\">\n    <oneSwitch name=\"RAW\">On</oneSwitch>\n    <oneSwitch name=\"MJPEG\">Off</oneSwitch>\n  </newSwitchVector>\n  <newSwitchVector device=\"V4L2 CCD\" name=\"Stack\">\n    <oneSwitch name=\"None\">On</oneSwitch>\n    <oneSwitch name=\"Mean\">Off</oneSwitch>\n    <oneSwitch name=\"Additive\">Off</oneSwitch>\n  </newSwitchVector>\n</INDIDriver>\n"
         );
         atomic_write_file(&xml_path, &xml_content)?;
     }
@@ -618,12 +648,37 @@ pub async fn apply_indi_v4l2_device(
 
     let esc_device = xml_escape(device_name);
     let esc_video = xml_escape(trimmed_video);
-    let payload = format!(
-        "<newTextVector device=\"{esc_device}\" name=\"DEVICE_PORT\"><oneText name=\"PORT\">{esc_video}</oneText></newTextVector>\n\
+
+    let disconnect_xml = format!(
+        "<newSwitchVector device=\"{esc_device}\" name=\"CONNECTION\"><oneSwitch name=\"DISCONNECT\">On</oneSwitch></newSwitchVector>\n"
+    );
+    let _ = stream.write_all(disconnect_xml.as_bytes()).await;
+    let _ = stream.flush().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let port_xml = format!(
+        "<newTextVector device=\"{esc_device}\" name=\"DEVICE_PORT\"><oneText name=\"PORT\">{esc_video}</oneText></newTextVector>\n"
+    );
+    let _ = stream.write_all(port_xml.as_bytes()).await;
+    let _ = stream.flush().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let connect_xml = format!(
+        "<newSwitchVector device=\"{esc_device}\" name=\"CONNECTION\"><oneSwitch name=\"CONNECT\">On</oneSwitch></newSwitchVector>\n"
+    );
+    let _ = stream.write_all(connect_xml.as_bytes()).await;
+    let _ = stream.flush().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let format_and_save_xml = format!(
+        "<newSwitchVector device=\"{esc_device}\" name=\"CCD_CAPTURE_FORMAT\"><oneSwitch name=\"INDI_MONO\">On</oneSwitch><oneSwitch name=\"INDI_RGB\">Off</oneSwitch></newSwitchVector>\n\
+         <newSwitchVector device=\"{esc_device}\" name=\"V4L2_FORMAT\"><oneSwitch name=\"YUYV 4:2:2\">On</oneSwitch><oneSwitch name=\"Motion-JPEG\">Off</oneSwitch></newSwitchVector>\n\
+         <newSwitchVector device=\"{esc_device}\" name=\"CCD_STREAM_ENCODER\"><oneSwitch name=\"RAW\">On</oneSwitch><oneSwitch name=\"MJPEG\">Off</oneSwitch></newSwitchVector>\n\
+         <newSwitchVector device=\"{esc_device}\" name=\"Stack\"><oneSwitch name=\"None\">On</oneSwitch><oneSwitch name=\"Mean\">Off</oneSwitch><oneSwitch name=\"Additive\">Off</oneSwitch></newSwitchVector>\n\
          <newSwitchVector device=\"{esc_device}\" name=\"CONFIG_PROCESS\"><oneSwitch name=\"CONFIG_SAVE\">On</oneSwitch></newSwitchVector>\n"
     );
 
-    let _ = stream.write_all(payload.as_bytes()).await;
+    let _ = stream.write_all(format_and_save_xml.as_bytes()).await;
     let _ = stream.flush().await;
     let _ = stream.shutdown().await;
 }

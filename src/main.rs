@@ -29,9 +29,9 @@ use routes::gallery::{
 };
 use routes::guider::{
     guider_clear_calibration, guider_connect, guider_dither, guider_exposure, guider_exposures,
-    guider_find_star, guider_loop, guider_pause, guider_profile, guider_profile_save,
-    guider_restart_phd2, guider_settings, guider_start, guider_status, guider_stop,
-    guider_v4l2_devices,
+    guider_find_star, guider_frame, guider_loop, guider_pause, guider_profile,
+    guider_profile_save, guider_restart_phd2, guider_settings, guider_start, guider_status,
+    guider_stop, guider_v4l2_devices,
 };
 use routes::mount::{
     handle_abort, handle_disconnect, handle_goto, handle_manual_move, handle_meridian_flip,
@@ -185,6 +185,7 @@ async fn main() -> std::io::Result<()> {
             .service(guider_v4l2_devices)
             .service(guider_profile)
             .service(guider_profile_save)
+            .service(guider_frame)
     })
     .bind(("0.0.0.0", 8080))?
     .run()

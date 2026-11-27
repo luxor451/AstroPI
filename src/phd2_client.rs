@@ -47,6 +47,9 @@ pub struct Phd2Status {
     pub settling: bool,
     pub last_error: Option<String>,
     pub history: Vec<GuideSample>,
+    pub frame_count: u64,
+    pub star_x: Option<f64>,
+    pub star_y: Option<f64>,
 }
 
 impl Default for Phd2Status {
@@ -67,6 +70,9 @@ impl Default for Phd2Status {
             settling: false,
             last_error: None,
             history: Vec::new(),
+            frame_count: 0,
+            star_x: None,
+            star_y: None,
         }
     }
 }
@@ -193,6 +199,15 @@ impl Phd2Client {
 
     pub async fn find_star(&self) -> Result<Value, String> {
         self.call("find_star", Value::Null).await
+    }
+
+    pub async fn save_image(&self) -> Result<String, String> {
+        let val = self.call("save_image", Value::Null).await?;
+        let filename = val
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "PHD2 save_image did not return a filename".to_string())?;
+        Ok(filename.to_string())
     }
 
     pub async fn start_guiding(
@@ -502,7 +517,31 @@ impl Phd2Client {
                 st.settling = false;
             }
             "LoopingExposures" => {
-                self.inner.status.write().await.app_state = "Looping".to_string();
+                let mut st = self.inner.status.write().await;
+                st.app_state = "Looping".to_string();
+                if let Some(frame) = val.get("Frame").and_then(|v| v.as_u64()) {
+                    st.frame_count = frame;
+                }
+                if let Some(star) = val.get("Star") {
+                    if let Some(snr) = star.get("SNR").and_then(|v| v.as_f64()) {
+                        st.last_snr = snr;
+                    }
+                    if let Some(hfd) = star.get("HFD").and_then(|v| v.as_f64()) {
+                        st.last_hfd = hfd;
+                    }
+                    if let Some(mass) = star.get("StarMass").and_then(|v| v.as_f64()) {
+                        st.last_star_mass = mass;
+                    }
+                }
+                if let Some(snr) = val.get("SNR").and_then(|v| v.as_f64()) {
+                    st.last_snr = snr;
+                }
+                if let Some(hfd) = val.get("HFD").and_then(|v| v.as_f64()) {
+                    st.last_hfd = hfd;
+                }
+                if let Some(mass) = val.get("StarMass").and_then(|v| v.as_f64()) {
+                    st.last_star_mass = mass;
+                }
             }
             "Paused" => {
                 self.inner.status.write().await.app_state = "Paused".to_string();
@@ -538,6 +577,8 @@ impl Phd2Client {
                 let mut st = self.inner.status.write().await;
                 st.app_state = "Selected".to_string();
                 st.last_error = None;
+                st.star_x = val.get("X").and_then(|v| v.as_f64());
+                st.star_y = val.get("Y").and_then(|v| v.as_f64());
             }
             "StarLost" => {
                 let reason = val

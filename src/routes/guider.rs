@@ -1,5 +1,10 @@
 use actix_web::{get, post, web, HttpResponse, Responder};
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::{DynamicImage, GrayImage};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::phd2_client::Phd2Status;
 use crate::phd2_config::{
@@ -53,6 +58,17 @@ pub async fn guider_connect(
     payload: web::Json<ConnectPayload>,
     data: web::Data<AppState>,
 ) -> impl Responder {
+    if !payload.connected {
+        let st = data.phd2.status().await;
+        if matches!(
+            st.app_state.as_str(),
+            "Looping" | "Guiding" | "Calibrating" | "Paused" | "LostLock" | "Selected"
+        ) {
+            let _ = data.phd2.stop_capture().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
     match data.phd2.set_connected(payload.connected).await {
         Ok(()) => HttpResponse::Ok().body(if payload.connected {
             "PHD2 equipment connected"
@@ -358,4 +374,165 @@ pub async fn guider_profile_save(
         .event_sender
         .send("PHD2 equipment profile saved and restarted.".to_string());
     HttpResponse::Ok().json(cfg)
+}
+
+fn fits_to_preview_jpeg(fits_path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(fits_path)
+        .map_err(|e| format!("Failed to read FITS {}: {e}", fits_path.display()))?;
+    if bytes.len() < 2880 {
+        return Err("FITS file smaller than 2880-byte header".to_string());
+    }
+
+    let mut width: usize = 0;
+    let mut height: usize = 0;
+    let mut bitpix: i32 = 16;
+    let mut bzero: f64 = 0.0;
+    let mut bscale: f64 = 1.0;
+    let mut data_offset: usize = 0;
+
+    let num_blocks = bytes.len() / 2880;
+    'blocks: for blk in 0..num_blocks {
+        let start = blk * 2880;
+        let block = &bytes[start..start + 2880];
+        for card_idx in 0..36 {
+            let card = &block[card_idx * 80..(card_idx + 1) * 80];
+            let card_str = String::from_utf8_lossy(card);
+            let trimmed = card_str.trim();
+            if trimmed == "END" {
+                data_offset = (blk + 1) * 2880;
+                break 'blocks;
+            }
+            if let Some((k, rest)) = card_str.split_once('=') {
+                let key = k.trim();
+                let val_str = rest.split('/').next().unwrap_or("").trim();
+                match key {
+                    "NAXIS1" => width = val_str.parse::<usize>().unwrap_or(width),
+                    "NAXIS2" => height = val_str.parse::<usize>().unwrap_or(height),
+                    "BITPIX" => bitpix = val_str.parse::<i32>().unwrap_or(bitpix),
+                    "BZERO" => bzero = val_str.parse::<f64>().unwrap_or(bzero),
+                    "BSCALE" => bscale = val_str.parse::<f64>().unwrap_or(bscale),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if data_offset == 0 || width == 0 || height == 0 {
+        return Err("Invalid FITS header (missing NAXIS1/NAXIS2/END)".to_string());
+    }
+
+    let count = width
+        .checked_mul(height)
+        .ok_or_else(|| "FITS dimensions overflow".to_string())?;
+    let bytes_per_pixel: usize = match bitpix {
+        8 => 1,
+        16 => 2,
+        -32 => 4,
+        other => return Err(format!("Unsupported FITS BITPIX: {other}")),
+    };
+    let needed = data_offset + count * bytes_per_pixel;
+    if bytes.len() < needed {
+        return Err("FITS file truncated before image data end".to_string());
+    }
+
+    let data = &bytes[data_offset..needed];
+    let mut values = Vec::with_capacity(count);
+    let bscale_f = bscale as f32;
+    let bzero_f = bzero as f32;
+
+    match bitpix {
+        8 => {
+            for &b in data {
+                values.push((b as f32) * bscale_f + bzero_f);
+            }
+        }
+        16 => {
+            for chunk in data.chunks_exact(2) {
+                let raw = i16::from_be_bytes([chunk[0], chunk[1]]) as f32;
+                values.push(raw * bscale_f + bzero_f);
+            }
+        }
+        -32 => {
+            for chunk in data.chunks_exact(4) {
+                let raw = f32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                values.push(raw * bscale_f + bzero_f);
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    let step = (count / 4096).max(1);
+    let mut samples: Vec<f32> = values
+        .iter()
+        .step_by(step)
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    if samples.is_empty() {
+        return Err("No finite pixels in FITS image".to_string());
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+
+    let lo = samples[samples.len() * 5 / 100];
+    let hi_idx = (samples.len() * 997 / 1000).min(samples.len() - 1);
+    let mut hi = samples[hi_idx];
+    if hi <= lo {
+        hi = lo + 1.0;
+    }
+    let span = hi - lo;
+
+    let gray_pixels: Vec<u8> = values
+        .into_iter()
+        .map(|v| {
+            let norm = if v.is_finite() {
+                ((v - lo) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (norm.powf(0.55) * 255.0).round().clamp(0.0, 255.0) as u8
+        })
+        .collect();
+
+    let gray = GrayImage::from_raw(width as u32, height as u32, gray_pixels)
+        .ok_or_else(|| "Failed to build GrayImage from FITS".to_string())?;
+
+    let resized = if width > 640 {
+        let new_h = ((height as u64 * 640) / width as u64).max(1) as u32;
+        image::imageops::resize(&gray, 640, new_h, FilterType::Triangle)
+    } else {
+        gray
+    };
+
+    let mut jpeg_buf = Vec::new();
+    let encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, 80);
+    DynamicImage::ImageLuma8(resized)
+        .write_with_encoder(encoder)
+        .map_err(|e| format!("JPEG encode error: {e}"))?;
+
+    Ok(jpeg_buf)
+}
+
+#[get("/guider/frame")]
+pub async fn guider_frame(data: web::Data<AppState>) -> impl Responder {
+    let filename = match data.phd2.save_image().await {
+        Ok(f) => f,
+        Err(e) => return HttpResponse::NotFound().body(e),
+    };
+
+    let path = PathBuf::from(&filename);
+    let res = tokio::task::spawn_blocking(move || {
+        let out = fits_to_preview_jpeg(&path);
+        let _ = std::fs::remove_file(&path);
+        out
+    })
+    .await;
+
+    match res {
+        Ok(Ok(jpeg)) => HttpResponse::Ok()
+            .insert_header(("Content-Type", "image/jpeg"))
+            .insert_header(("Cache-Control", "no-store"))
+            .body(jpeg),
+        Ok(Err(e)) => HttpResponse::InternalServerError().body(e),
+        Err(e) => HttpResponse::InternalServerError().body(format!("Frame task panicked: {e}")),
+    }
 }
