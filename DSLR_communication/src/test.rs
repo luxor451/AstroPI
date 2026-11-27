@@ -26,7 +26,7 @@ mod tests {
         let temp = std::env::temp_dir();
 
         println!("Taking 5 second exposure at ISO 800...");
-        let path = camera.take_photo(800, None, 5, &temp, None).await.expect("Failed to take photo");
+        let path = camera.take_photo(800, None, 5.0, &temp, None).await.expect("Failed to take photo");
         
         println!("Saved to: {}", path.display());
         assert!(path.exists());
@@ -42,7 +42,7 @@ mod tests {
 
         println!("Taking 60 second exposure at ISO 1600...");
         let path = camera
-            .take_photo(1600,  None, 60, Path::new("."), None)
+            .take_photo(1600, None, 60.0, Path::new("."), None)
             .await
             .expect("Failed to take photo");
 

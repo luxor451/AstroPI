@@ -395,14 +395,14 @@ impl IndiClient {
     ///
     /// # Example
     /// ```no_run
-    /// # tokio_test::block_on(async {
+    /// # async fn demo() {
     /// use eqmod_communication::IndiClient;
     ///
-    /// let mut client = IndiClient::new("localhost", 7624, "EQMod Mount").await.unwrap();
+    /// let mut client = IndiClient::new("localhost", 7624, "EQMod Mount", None).await.unwrap();
     /// client.connect().await.unwrap();
     /// // Set location to Paris, France
     /// client.set_location(48.8566, 2.3522, 35.0).await.unwrap();
-    /// # });
+    /// # }
     /// ```
     pub async fn set_location(&self, latitude: f64, longitude: f64, elevation: f64) -> Result<()> {
         assert!(elevation >= -500.0 && elevation <= 9000.0, "Elevation must be between -500 and 9000 meters");
@@ -677,32 +677,28 @@ impl IndiClient {
         let before = self.get_pier_side().await;
         println!("Meridian flip: pier side before = {}", before);
 
-        // Request the opposite pier side BEFORE issuing the goto.
+        // Request the opposite pier side BEFORE issuing the goto (TARGETPIERSIDE;
+        // TELESCOPE_PIER_SIDE is read-only and writes to it were ignored).
         match before {
             PierSide::West => {
                 println!("Meridian flip: requesting PIER_EAST");
-                self.send_switch("TELESCOPE_PIER_SIDE", &[
-                    ("PIER_EAST", true),
-                    ("PIER_WEST", false),
-                ]).await?;
+                self.set_target_pier_side(Some(PierSide::East)).await?;
             }
             PierSide::East => {
                 println!("Meridian flip: requesting PIER_WEST");
-                self.send_switch("TELESCOPE_PIER_SIDE", &[
-                    ("PIER_WEST", true),
-                    ("PIER_EAST", false),
-                ]).await?;
+                self.set_target_pier_side(Some(PierSide::West)).await?;
             }
             PierSide::Unknown => {
                 println!("Meridian flip: pier side unknown, proceeding with goto only");
             }
         }
 
-        // Small delay to let EQMod process the pier side change request.
-        sleep(Duration::from_millis(500)).await;
-
         // Re-issue goto – EQMod should now slew to the opposite side.
-        self.goto(target_ra_h, target_dec_deg, is_running).await?;
+        let goto_res = self.goto(target_ra_h, target_dec_deg, is_running).await;
+        if let Err(e) = self.set_target_pier_side(None).await {
+            eprintln!("WARNING: could not restore TARGETPIERSIDE=AUTO: {}", e);
+        }
+        goto_res?;
 
         let after = self.get_pier_side().await;
         println!("Meridian flip: pier side after  = {}", after);
@@ -721,36 +717,52 @@ impl IndiClient {
         Ok(after)
     }
 
+    /// Pin EQMod's pier side for the next GOTO via `TARGETPIERSIDE` (rw, OneOfMany:
+    /// AUTO / PIER_WEST / PIER_EAST). `TELESCOPE_PIER_SIDE` is read-only in INDI, so
+    /// writing it is silently ignored. `None` restores AUTO.
+    async fn set_target_pier_side(&self, side: Option<PierSide>) -> Result<()> {
+        let (auto, west, east) = match side {
+            Some(PierSide::West) => (false, true, false),
+            Some(PierSide::East) => (false, false, true),
+            _ => (true, false, false),
+        };
+        self.send_switch("TARGETPIERSIDE", &[
+            ("AUTO", auto),
+            ("PIER_WEST", west),
+            ("PIER_EAST", east),
+        ]).await?;
+        sleep(Duration::from_millis(500)).await;
+        Ok(())
+    }
+
     /// GoTo while keeping the mount on its current pier side — no flip allowed.
     ///
     /// Polar alignment rotates the RA axis by a fixed angle. A pier flip would
     /// swing the mount hundreds of degrees in the opposite direction and can hit
-    /// the tripod, so we pin the pier side before issuing the slew.
+    /// the tripod, so we pin the pier side before issuing the slew, then check it
+    /// did not change. TARGETPIERSIDE is always restored to AUTO afterwards.
     pub async fn goto_preserve_pier_side(
         &self,
         ra: f64,
         dec: f64,
         is_running: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        let current_side = self.get_pier_side().await;
-        match current_side {
-            PierSide::West => {
-                self.send_switch("TELESCOPE_PIER_SIDE", &[
-                    ("PIER_WEST", true),
-                    ("PIER_EAST", false),
-                ]).await?;
-                sleep(Duration::from_millis(500)).await;
-            }
-            PierSide::East => {
-                self.send_switch("TELESCOPE_PIER_SIDE", &[
-                    ("PIER_WEST", false),
-                    ("PIER_EAST", true),
-                ]).await?;
-                sleep(Duration::from_millis(500)).await;
-            }
-            PierSide::Unknown => {}
+        let before = self.get_pier_side().await;
+        if before != PierSide::Unknown {
+            self.set_target_pier_side(Some(before)).await?;
         }
-        self.goto(ra, dec, is_running).await
+        let goto_res = self.goto(ra, dec, is_running).await;
+        let after = self.get_pier_side().await;
+        if let Err(e) = self.set_target_pier_side(None).await {
+            eprintln!("WARNING: could not restore TARGETPIERSIDE=AUTO: {}", e);
+        }
+        goto_res?;
+        if before != PierSide::Unknown && after != before {
+            return Err(IndiError::Command(format!(
+                "pier side changed during slew ({} → {})", before, after
+            )));
+        }
+        Ok(())
     }
 
     // --------- internal helpers ---------

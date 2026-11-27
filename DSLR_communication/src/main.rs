@@ -2,7 +2,7 @@ use camera_control::CameraController;
 use gphoto2::Result;
 use std::path::Path;
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     // Connect to the camera
     println!("Connecting to camera...");
@@ -26,7 +26,7 @@ async fn main() -> Result<()> {
     println!("Settings: ISO 800, 5 seconds");
     println!("Make sure camera is in Bulb mode!");
 
-    match camera.take_photo(800, None, 5, Path::new("."), None).await {
+    match camera.take_photo(800, None, 5.0, Path::new("."), None).await {
         Ok(path) => println!("Saved to: {}", path.display()),
         Err(e) => println!("Failed: {}", e),
     }

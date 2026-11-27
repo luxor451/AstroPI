@@ -149,7 +149,7 @@ pub async fn polar_rotate_ra(
         let d: f64 = parts[0].parse().unwrap_or(0.0);
         let m: f64 = parts[1].parse().unwrap_or(0.0);
         let s: f64 = parts[2].parse().unwrap_or(0.0);
-        let sign = if d < 0.0 { -1.0 } else { 1.0 };
+        let sign = if d.is_sign_negative() { -1.0 } else { 1.0 }; // catches "-0:30:00"
         sign * (d.abs() + m / 60.0 + s / 3600.0)
     };
 

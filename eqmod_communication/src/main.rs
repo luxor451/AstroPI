@@ -10,7 +10,7 @@ const ELEVATION: f64 = 600.0;     // meters
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = IndiClient::new("localhost", PORT, DEVICE_NAME).await?;
+    let mut client = IndiClient::new("localhost", PORT, DEVICE_NAME, None).await?;
 
     client.connect().await?;
     println!("Mount connected and ready!");
@@ -18,7 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     client.init_date_pos(LATITUDE, LONGITUDE, ELEVATION).await?;
     
     // Now you can use goto commands and the mount will know its true position
-    client.goto(0.0, 15.0).await?;
+    client.goto(0.0, 15.0, None).await?;
 
     client.disconnect().await?;
     

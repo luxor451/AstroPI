@@ -910,9 +910,9 @@ def cmd_solve(image_path: str, ra_hint_deg: float, dec_hint_deg: float,
     Timing checkpoints are printed to stderr.
 
     Three attempts are made before giving up, each with more relaxed params:
-      1. Tight:  given scale range + hint radius,  positional_noise=2 px
-      2. Wide:   2× scale range + 2× hint radius,  positional_noise=3 px
-      3. Blind:  full scale range,  no position hint, positional_noise=3 px
+      1. Tight:  given scale range + hint radius
+      2. Blind:  given scale range, no position hint
+      3. Blind:  3× scale range, no position hint (slow last resort)
     """
     import time
     import astrometry
@@ -969,6 +969,12 @@ def cmd_solve(image_path: str, ra_hint_deg: float, dec_hint_deg: float,
     mid_scale   = (pixel_scale_low + pixel_scale_high) / 2.0
     half_range  = (pixel_scale_high - pixel_scale_low) / 2.0
 
+    # Order matters for speed. The pixel scale is fixed by the optics, so keep
+    # the configured scale range and drop the position hint first: a blind
+    # solve at the right scale takes ~1 s on a laptop, whereas widening the
+    # scale range (old "wide" attempt) took ~85 s there and >10 min on the Pi.
+    # The hint is often wrong: an unsynced EQMod mount reports Dec=90 (home)
+    # wherever the scope actually points.
     attempts = [
         dict(
             label="tight (given hint)",
@@ -978,17 +984,13 @@ def cmd_solve(image_path: str, ra_hint_deg: float, dec_hint_deg: float,
             noise=3.0,
         ),
         dict(
-            label="wide (2× scale + 2× radius)",
-            size_hint=astrometry.SizeHint(
-                max(0.1, mid_scale - half_range * 2),
-                mid_scale + half_range * 2,
-            ),
-            position_hint=astrometry.PositionHint(ra_hint_deg, dec_hint_deg,
-                                                   search_radius_deg * 2),
+            label="blind (given scale, no position hint)",
+            size_hint=astrometry.SizeHint(pixel_scale_low, pixel_scale_high),
+            position_hint=None,
             noise=3.0,
         ),
         dict(
-            label="blind (no position hint)",
+            label="blind (3× scale, no position hint)",
             size_hint=astrometry.SizeHint(
                 max(0.1, mid_scale - half_range * 3),
                 mid_scale + half_range * 3,
