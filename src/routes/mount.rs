@@ -110,6 +110,8 @@ pub async fn handle_goto(
     let target = make_initial_guess(ra.0 as i64, ra.1 as i64, ra.2, dec.0, dec.1, dec.2);
     let use_closed_loop = payload.closed_loop.unwrap_or(false);
 
+    let _ = data.phd2.stop_if_active(&data.event_sender).await;
+
     let result = goto_closed_loop(
         &client,
         camera,
@@ -179,6 +181,7 @@ pub async fn handle_abort(data: web::Data<AppState>) -> impl Responder {
     let _ = data.event_sender.send("Received Abort request".to_string());
 
     data.is_running.store(false, Ordering::Relaxed);
+    let _ = data.phd2.stop_if_active(&data.event_sender).await;
 
     let client_opt = data.indi_client.read().await;
     if let Some(client) = client_opt.as_ref() {
@@ -205,6 +208,7 @@ pub async fn handle_park(data: web::Data<AppState>) -> impl Responder {
 
     let client_opt = data.indi_client.read().await;
     if let Some(client) = client_opt.as_ref() {
+        let _ = data.phd2.stop_if_active(&data.event_sender).await;
         if let Err(e) = client.park().await {
             eprintln!("Failed to park: {}", e);
             let _ = data.event_sender.send(format!("Failed to park: {}", e));
@@ -272,7 +276,7 @@ pub async fn handle_meridian_flip(
         let d: f64 = p[0].parse().ok()?;
         let m: f64 = p[1].parse().ok()?;
         let s: f64 = p[2].parse().ok()?;
-        let sign = if d < 0.0 { -1.0 } else { 1.0 };
+        let sign = if d.is_sign_negative() { -1.0 } else { 1.0 }; // catches "-0:30:00"
         Some(sign * (d.abs() + m / 60.0 + s / 3600.0))
     };
 
@@ -290,6 +294,8 @@ pub async fn handle_meridian_flip(
         Some(c) => c,
         None => return HttpResponse::InternalServerError().body("EQMod not connected"),
     };
+
+    let _ = data.phd2.stop_if_active(&data.event_sender).await;
 
     let _ = data.event_sender.send(format!(
         "Force meridian flip to RA={:.4}h, Dec={:.4}°",
@@ -379,7 +385,7 @@ pub async fn handle_restart_indi(data: web::Data<AppState>) -> impl Responder {
         .event_sender
         .send("Starting new INDI server...".to_string());
     match std::process::Command::new("indiserver")
-        .arg("indi_eqmod_telescope")
+        .args(["indi_eqmod_telescope", "indi_v4l2_ccd"])
         .spawn()
     {
         Ok(child) => {

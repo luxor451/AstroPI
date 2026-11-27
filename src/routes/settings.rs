@@ -2,7 +2,7 @@ use actix_web::{get, post, web, HttpResponse, Responder};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{
-    AppState, BackendSequenceState, CameraGlobalSettings, Location, SequenceOptions,
+    AppState, BackendSequenceState, CameraGlobalSettings, GuideSettings, Location, SequenceOptions,
     SequenceStateUpdate,
 };
 
@@ -20,6 +20,7 @@ struct SettingsResponse {
     observer_location: Location,
     sequence_options: SequenceOptions,
     sequence_state: BackendSequenceState,
+    guide_settings: GuideSettings,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +30,7 @@ pub struct SettingsUpdate {
     pub observer_location: Option<Location>,
     pub sequence_options: Option<SequenceOptions>,
     pub sequence_state: Option<SequenceStateUpdate>,
+    pub guide_settings: Option<GuideSettings>,
 }
 
 #[get("/location")]
@@ -88,6 +90,7 @@ pub async fn get_settings(data: web::Data<AppState>) -> impl Responder {
     let loc = data.location.lock().await.clone();
     let seq = data.sequence_options.lock().await.clone();
     let ss = data.sequence_state.lock().await.clone();
+    let gs = data.guide_settings.lock().await.clone();
 
     HttpResponse::Ok().json(SettingsResponse {
         camera_settings: cam,
@@ -95,6 +98,7 @@ pub async fn get_settings(data: web::Data<AppState>) -> impl Responder {
         observer_location: loc,
         sequence_options: seq,
         sequence_state: ss,
+        guide_settings: gs,
     })
 }
 
@@ -130,6 +134,10 @@ pub async fn update_settings(
     if let Some(ref so) = payload.sequence_options {
         let mut opts = data.sequence_options.lock().await;
         *opts = so.clone();
+    }
+    if let Some(ref gs) = payload.guide_settings {
+        let mut guide = data.guide_settings.lock().await;
+        *guide = gs.clone();
     }
     if let Some(ref su) = payload.sequence_state {
         let mut ss = data.sequence_state.lock().await;

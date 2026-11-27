@@ -23,6 +23,11 @@ struct StatusResponse {
     hour_angle: Option<f64>,
     /// Estimated minutes until the meridian flip triggers (null when no flip is configured).
     time_to_flip_minutes: Option<f64>,
+    phd2_connected: bool,
+    guider_state: String,
+    guide_rms_total: f64,
+    guide_rms_ra: f64,
+    guide_rms_dec: f64,
 }
 
 #[get("/ping")]
@@ -122,6 +127,7 @@ pub async fn handle_status(data: web::Data<AppState>) -> impl Responder {
         }
     };
     let is_running = data.is_running.load(Ordering::Relaxed);
+    let phd2_status = data.phd2.status().await;
 
     HttpResponse::Ok().json(StatusResponse {
         camera_connected,
@@ -133,6 +139,11 @@ pub async fn handle_status(data: web::Data<AppState>) -> impl Responder {
         pier_side,
         hour_angle,
         time_to_flip_minutes,
+        phd2_connected: phd2_status.connected,
+        guider_state: phd2_status.app_state,
+        guide_rms_total: phd2_status.rms_total_arcsec,
+        guide_rms_ra: phd2_status.rms_ra_arcsec,
+        guide_rms_dec: phd2_status.rms_dec_arcsec,
     })
 }
 

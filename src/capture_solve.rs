@@ -16,6 +16,8 @@ use astro_pi_plate_solving::{
 
 use crate::astrometry_solver::{raw_to_jpeg_fast, solve_with_astrometry};
 use crate::goto_closed_loop::goto_closed_loop;
+use crate::phd2_client::Phd2Client;
+use crate::state::GuideSettings;
 use camera_control::CameraController;
 use eqmod_communication::IndiClient;
 use serde::Deserialize;
@@ -254,6 +256,8 @@ pub async fn run_sequence(
     recenter_platesolve_secs: f64,
     camera_model: &str,
     custom_suffix: &str,
+    phd2: Option<&Phd2Client>,
+    guide_settings: Option<&GuideSettings>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Initial message handled by caller to ensure immediate feedback
     // println!("Starting sequence (resuming from {})...", resume_from_idx);
@@ -342,6 +346,12 @@ pub async fn run_sequence(
                         .needs_meridian_flip(fc.longitude_deg, fc.post_meridian_limit_h)
                         .await
                     {
+                        let was_guiding = if let Some(p) = phd2 {
+                            p.stop_if_active(sender).await
+                        } else {
+                            false
+                        };
+
                         let pier_before = client.get_pier_side().await;
                         let ha = client
                             .get_hour_angle(fc.longitude_deg)
@@ -385,6 +395,24 @@ pub async fn run_sequence(
                                 sender.send("Sequence cancelled during meridian flip.".to_string());
                             return Ok(());
                         }
+
+                        if was_guiding {
+                            if let (Some(p), Some(gs)) = (phd2, guide_settings) {
+                                let _ = sender
+                                    .send("Resuming PHD2 guiding after meridian flip...".to_string());
+                                if let Err(e) = p
+                                    .start_guiding_and_wait(gs, false, Some(is_running.as_ref()))
+                                    .await
+                                {
+                                    let _ = sender.send(format!(
+                                        "PHD2 resume after flip failed: {e}. Continuing unguided."
+                                    ));
+                                } else {
+                                    let _ = sender
+                                        .send("PHD2 guiding settled after flip.".to_string());
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -398,6 +426,12 @@ pub async fn run_sequence(
                 if let (Some(client), Some((rc_ra_h, rc_dec_deg)), Some(rc_cfg)) =
                     (indi_client, recenter_target, recenter_cam_config)
                 {
+                    let was_guiding = if let Some(p) = phd2 {
+                        p.stop_if_active(sender).await
+                    } else {
+                        false
+                    };
+
                     let msg = format!(
                         "Auto-recenter: {} light frames captured, recentering...",
                         light_counter
@@ -442,6 +476,53 @@ pub async fn run_sequence(
                     if !is_running.load(Ordering::Relaxed) {
                         let _ = sender.send("Sequence cancelled during recenter.".to_string());
                         return Ok(());
+                    }
+
+                    if was_guiding {
+                        if let (Some(p), Some(gs)) = (phd2, guide_settings) {
+                            let _ = sender
+                                .send("Resuming PHD2 guiding after auto-recenter...".to_string());
+                            if let Err(e) = p
+                                .start_guiding_and_wait(gs, false, Some(is_running.as_ref()))
+                                .await
+                            {
+                                let _ = sender.send(format!(
+                                    "PHD2 resume after recenter failed: {e}. Continuing unguided."
+                                ));
+                            } else {
+                                let _ = sender
+                                    .send("PHD2 guiding settled after recenter.".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Ensure PHD2 is guiding before Light exposure ---
+            if matches!(item.item_type, SequenceType::Light) {
+                if let (Some(p), Some(gs)) = (phd2, guide_settings) {
+                    if gs.auto_guide_sequence && p.is_connected().await {
+                        let st = p.status().await;
+                        if st.app_state == "Paused" {
+                            let _ = p.set_paused(false, false).await;
+                        } else if st.app_state != "Guiding" {
+                            let _ = sender.send("Starting PHD2 guiding...".to_string());
+                            match p
+                                .start_guiding_and_wait(gs, false, Some(is_running.as_ref()))
+                                .await
+                            {
+                                Ok(()) => {
+                                    let _ = sender.send("PHD2 guiding settled.".to_string());
+                                }
+                                Err(e) => {
+                                    let msg = format!(
+                                        "PHD2 guide start failed: {e}. Continuing unguided."
+                                    );
+                                    eprintln!("{msg}");
+                                    let _ = sender.send(msg);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -611,9 +692,48 @@ pub async fn run_sequence(
                 }));
             }
 
-            // Track completed light frames for auto-recenter
+            // Track completed light frames for auto-recenter and dithering
             if matches!(item.item_type, SequenceType::Light) {
                 light_counter += 1;
+
+                if is_running.load(Ordering::Relaxed)
+                    && !should_pause.load(Ordering::Relaxed)
+                    && i + 1 < item.count
+                {
+                    if let (Some(p), Some(gs)) = (phd2, guide_settings) {
+                        if gs.dither_enabled
+                            && gs.dither_every > 0
+                            && light_counter % gs.dither_every == 0
+                            && p.is_connected().await
+                            && p.status().await.app_state == "Guiding"
+                        {
+                            let _ = sender.send(format!(
+                                "Dithering ({:.1} px)...",
+                                gs.dither_pixels
+                            ));
+                            match p
+                                .dither_and_wait(
+                                    gs.dither_pixels,
+                                    gs.dither_ra_only,
+                                    gs,
+                                    Some(is_running.as_ref()),
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    let _ = sender.send("Dither settled.".to_string());
+                                }
+                                Err(e) => {
+                                    let msg = format!(
+                                        "Dither warning: {e}. Continuing sequence."
+                                    );
+                                    eprintln!("{msg}");
+                                    let _ = sender.send(msg);
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Check pause AFTER capture (so we can pause between frames)

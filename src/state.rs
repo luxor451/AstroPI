@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
 use crate::capture_solve::MeridianFlipConfig;
+use crate::phd2_client::Phd2Client;
 use astro_pi_plate_solving::CameraConfig;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -121,6 +122,33 @@ pub struct SequenceStateUpdate {
     pub progress: Option<SequenceProgress>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GuideSettings {
+    pub dither_enabled: bool,
+    pub dither_every: u32,
+    pub dither_pixels: f64,
+    pub dither_ra_only: bool,
+    pub settle_pixels: f64,
+    pub settle_time_s: f64,
+    pub settle_timeout_s: f64,
+    pub auto_guide_sequence: bool,
+}
+
+impl Default for GuideSettings {
+    fn default() -> Self {
+        Self {
+            dither_enabled: true,
+            dither_every: 1,
+            dither_pixels: 5.0,
+            dither_ra_only: false,
+            settle_pixels: 1.5,
+            settle_time_s: 8.0,
+            settle_timeout_s: 45.0,
+            auto_guide_sequence: true,
+        }
+    }
+}
+
 pub struct AppState {
     pub indi_client: RwLock<Option<eqmod_communication::IndiClient>>,
     pub camera: Mutex<Option<camera_control::CameraController>>,
@@ -135,4 +163,6 @@ pub struct AppState {
     pub should_pause: Arc<AtomicBool>,
     /// Active meridian-flip configuration (set when a sequence with flip is running).
     pub active_flip_config: Mutex<Option<MeridianFlipConfig>>,
+    pub phd2: Phd2Client,
+    pub guide_settings: Mutex<GuideSettings>,
 }

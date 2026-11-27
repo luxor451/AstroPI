@@ -1,6 +1,7 @@
 mod astrometry_solver;
 mod capture_solve;
 mod goto_closed_loop;
+mod phd2_client;
 mod routes;
 mod state;
 
@@ -12,7 +13,9 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 
 use camera_control::CameraController;
 use goto_closed_loop::init_eqmod_goto;
-use state::{AppState, BackendSequenceState, CameraGlobalSettings, Location, SequenceOptions};
+use state::{
+    AppState, BackendSequenceState, CameraGlobalSettings, GuideSettings, Location, SequenceOptions,
+};
 
 use routes::camera::{
     get_sequence_preview, get_snap_preview, handle_connect_camera, handle_disconnect_camera,
@@ -22,6 +25,11 @@ use routes::gallery::{
     gallery_convert_fits, gallery_delete, gallery_delete_folder, gallery_download, gallery_files,
     gallery_fits_header, gallery_platesolve, gallery_platesolve_snap, gallery_preview,
     gallery_thumbnail,
+};
+use routes::guider::{
+    guider_clear_calibration, guider_connect, guider_dither, guider_exposure, guider_exposures,
+    guider_find_star, guider_loop, guider_pause, guider_restart_phd2, guider_settings,
+    guider_start, guider_status, guider_stop,
 };
 use routes::mount::{
     handle_abort, handle_disconnect, handle_goto, handle_manual_move, handle_meridian_flip,
@@ -37,7 +45,7 @@ use routes::system::{handle_reboot, handle_shutdown, update_time};
 async fn main() -> std::io::Result<()> {
     println!("Starting INDI server...");
     let indi_process = std::process::Command::new("indiserver")
-        .arg("indi_eqmod_telescope")
+        .args(["indi_eqmod_telescope", "indi_v4l2_ccd"])
         .spawn()
         .expect("Failed to start INDI server");
 
@@ -46,6 +54,7 @@ async fn main() -> std::io::Result<()> {
     println!("Initializing hardware...");
 
     let (tx, _rx) = broadcast::channel(100);
+    let phd2 = phd2_client::Phd2Client::new(tx.clone());
 
     let camera = match CameraController::connect().await {
         Ok(c) => {
@@ -94,6 +103,8 @@ async fn main() -> std::io::Result<()> {
         sequence_state: Mutex::new(BackendSequenceState::default()),
         should_pause: Arc::new(AtomicBool::new(false)),
         active_flip_config: Mutex::new(None),
+        phd2,
+        guide_settings: Mutex::new(GuideSettings::default()),
     });
 
     std::fs::create_dir_all("imgs/livefeed").expect("Failed to create imgs/ directory");
@@ -155,6 +166,20 @@ async fn main() -> std::io::Result<()> {
             .service(sse_events)
             .service(ping)
             .service(receive_command)
+            // Guider (PHD2)
+            .service(guider_status)
+            .service(guider_connect)
+            .service(guider_loop)
+            .service(guider_find_star)
+            .service(guider_start)
+            .service(guider_stop)
+            .service(guider_pause)
+            .service(guider_dither)
+            .service(guider_clear_calibration)
+            .service(guider_exposure)
+            .service(guider_exposures)
+            .service(guider_settings)
+            .service(guider_restart_phd2)
     })
     .bind(("0.0.0.0", 8080))?
     .run()

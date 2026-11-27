@@ -71,6 +71,7 @@ pub async fn handle_start_sequence(
         let opts = data.sequence_options.lock().await;
         opts.custom_suffix.clone()
     };
+    let guide_settings = data.guide_settings.lock().await.clone();
 
     let capture_settings = CaptureSettings {
         iso,
@@ -105,7 +106,7 @@ pub async fn handle_start_sequence(
         let d: f64 = p[0].parse().ok()?;
         let m: f64 = p[1].parse().ok()?;
         let s: f64 = p[2].parse().ok()?;
-        let sign = if d < 0.0 { -1.0 } else { 1.0 };
+        let sign = if d.is_sign_negative() { -1.0 } else { 1.0 }; // catches "-0:30:00"
         Some(sign * (d.abs() + m / 60.0 + s / 3600.0))
     };
     let parse_time_tuple = |s: &str| -> Option<(u8, u8, f64)> {
@@ -208,6 +209,7 @@ pub async fn handle_start_sequence(
 
             // --- Park-only group ---
             if group.park.unwrap_or(false) {
+                let _ = data_clone.phd2.stop_if_active(&data_clone.event_sender).await;
                 let _ = data_clone
                     .event_sender
                     .send("Parking mount (sequence group)...".to_string());
@@ -254,6 +256,7 @@ pub async fn handle_start_sequence(
                                 save_directory: PathBuf::from("/media/mmcblk1p1/goto/captures"),
                             };
                             if let Some(indi) = indi_ref {
+                                let _ = data_clone.phd2.stop_if_active(&data_clone.event_sender).await;
                                 let goto_result = goto_closed_loop(
                                     indi,
                                     Some(camera),
@@ -364,6 +367,8 @@ pub async fn handle_start_sequence(
                 platesolving_exposure,
                 &camera_model,
                 &custom_suffix,
+                Some(&data_clone.phd2),
+                Some(&guide_settings),
             )
             .await
             .map_err(|e| e.to_string());
@@ -426,6 +431,7 @@ pub async fn handle_start_sequence(
 
         if all_ok && !is_paused {
             if payload.park_after.unwrap_or(false) {
+                let _ = data_clone.phd2.stop_if_active(&data_clone.event_sender).await;
                 let _ = data_clone
                     .event_sender
                     .send("Parking mount after sequence...".to_string());
@@ -463,6 +469,7 @@ pub async fn handle_stop(data: web::Data<AppState>) -> impl Responder {
     println!("Received Stop request");
     let _ = data.event_sender.send("Received Stop request".to_string());
     data.is_running.store(false, Ordering::Relaxed);
+    let _ = data.phd2.stop_if_active(&data.event_sender).await;
     {
         let mut ss = data.sequence_state.lock().await;
         ss.status = "idle".to_string();
