@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AstroPI Simulator</title>
+<style>
+  :root {
+    --bg: #101114; --panel: #17181c; --line: #2a2c33; --text: #d6d8de; --muted: #8a8f9c;
+    --accent: #e0a040; --ok: #6fae7c; --bad: #c96a62;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: center; justify-content: space-between;
+           padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: .02em; }
+  .pill { font-size: 12px; color: var(--muted); }
+  .pill b { font-weight: 600; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 16px;
+         padding: 16px; max-width: 1100px; margin: 0 auto; }
+  @media (max-width: 760px) { main { grid-template-columns: minmax(0, 1fr); } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em;
+       color: var(--muted); margin: 0 0 10px; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0 0 12px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; font-variant-numeric: tabular-nums; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+  .sub { color: var(--muted); font-size: 12px; margin: 2px 0 12px; }
+  button, select { font: inherit; color: var(--text); background: transparent;
+                   border: 1px solid var(--line); border-radius: 6px; padding: 7px 12px; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  button.primary { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+  .knobs { display: grid; grid-template-columns: 90px repeat(2, minmax(0, 1fr)); gap: 8px; align-items: center; margin-top: 10px; }
+  .knobs span { color: var(--muted); }
+  .values { display: flex; gap: 22px; margin: 10px 0 4px; font-family: ui-monospace, Menlo, monospace; }
+  .values div span { display: block; font-size: 11px; color: var(--muted); font-family: system-ui, sans-serif; }
+  .values b { font-size: 20px; font-weight: 500; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  svg { width: 100%; max-width: 420px; display: block; margin: 0 auto; }
+  label { color: var(--muted); display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+  #msg { min-height: 1.4em; font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .hidden-truth .truth { visibility: hidden; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AstroPI Simulator</h1>
+  <div class="pill" id="conn">connecting…</div>
+</header>
+<main>
+  <section>
+    <h2>Mount</h2>
+    <div class="sub">What the INDI telescope simulator reports, and where the camera really points.</div>
+    <dl>
+      <dt>Reports RA</dt><dd id="m-ra">–</dd>
+      <dt>Reports Dec</dt><dd id="m-dec">–</dd>
+      <dt>Hour angle</dt><dd id="m-ha">–</dd>
+      <dt>Status</dt><dd id="m-status">–</dd>
+      <dt>Pier side</dt><dd id="m-pier">–</dd>
+      <dt>LST</dt><dd id="m-lst">–</dd>
+    </dl>
+    <dl class="truth">
+      <dt>Camera RA (J2000)</dt><dd id="c-ra">–</dd>
+      <dt>Camera Dec (J2000)</dt><dd id="c-dec">–</dd>
+      <dt>Off from reported</dt><dd id="c-off">–</dd>
+      <dt>Index error</dt><dd id="c-idx">–</dd>
+    </dl>
+    <div class="row">
+      <button class="primary" id="home">Go home (polar align start)</button>
+    </div>
+    <div class="sub">Home = Dec 90, counterweight down, syncs forgotten (like re-homing a real mount).
+      Slew and GoTo from the app's Mount tab as usual.</div>
+  </section>
+
+  <section>
+    <h2>Polar axis (truth)</h2>
+    <div class="sub">Seen from behind the mount, facing north. Cross = true pole, amber dot = the mount's RA axis.</div>
+    <svg id="reticle" viewBox="0 0 300 300" aria-label="Polar axis position"></svg>
+    <div class="values truth">
+      <div><span>Altitude</span><b id="p-alt">–</b></div>
+      <div><span>Azimuth</span><b id="p-az">–</b></div>
+      <div><span>Total</span><b id="p-tot">–</b></div>
+    </div>
+    <div class="knobs">
+      <span>Altitude</span>
+      <button data-knob="alt" data-sign="1">▲ Raise</button>
+      <button data-knob="alt" data-sign="-1">▼ Lower</button>
+      <span>Azimuth</span>
+      <button data-knob="az" data-sign="1">◀ Move west</button>
+      <button data-knob="az" data-sign="-1">Move east ▶</button>
+      <span>Step</span>
+      <select id="step">
+        <option value="0.5">0.5′</option>
+        <option value="1">1′</option>
+        <option value="5" selected>5′</option>
+        <option value="15">15′</option>
+        <option value="30">30′</option>
+      </select>
+      <span></span>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="hide"> Hide truth (test blind)</label>
+      <button id="random">Random error</button>
+      <button id="reset">Reset errors</button>
+    </div>
+    <div id="msg"></div>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const RINGS = [1, 2, 5, 15, 30, 60, 120, 240];
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+  };
+  const hms = h => { if (h == null) return '–'; h = ((h % 24) + 24) % 24;
+    const H = Math.floor(h), M = Math.floor((h - H) * 60), S = ((h - H) * 60 - M) * 60;
+    return `${String(H).padStart(2, '0')}h ${String(M).padStart(2, '0')}m ${S.toFixed(1).padStart(4, '0')}s`; };
+  const dms = d => { if (d == null) return '–'; const s = d < 0 ? '−' : '+'; d = Math.abs(d);
+    const D = Math.floor(d), M = Math.floor((d - D) * 60), S = ((d - D) * 60 - M) * 60;
+    return `${s}${String(D).padStart(2, '0')}° ${String(M).padStart(2, '0')}′ ${S.toFixed(0).padStart(2, '0')}″`; };
+  const arcmin = v => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(1)}′`;
+  const msg = t => { $('msg').textContent = t || ''; };
+
+  async function call(path, body) {
+    const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                  body: body ? JSON.stringify(body) : undefined });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json().catch(() => ({}));
+  }
+
+  function drawReticle(alt, az) {
+    const svg = $('reticle'), c = 150, rmax = 128;
+    const worst = Math.max(Math.abs(alt), Math.abs(az), 0.5);
+    const range = RINGS.find(r => r >= worst * 1.15) ?? RINGS[RINGS.length - 1];
+    const k = rmax / range;
+    const rings = RINGS.filter(r => r <= range && r * k >= 10);
+    let s = '';
+    for (const r of rings) {
+      s += `<circle cx="${c}" cy="${c}" r="${r * k}" fill="none" stroke="#2a2c33" stroke-width="1"/>`;
+      s += `<text x="${c + r * k * 0.707 + 3}" y="${c - r * k * 0.707 - 3}" fill="#5d626e" font-size="9">${r >= 60 ? r / 60 + '°' : r + '′'}</text>`;
+    }
+    s += `<line x1="${c - 10}" y1="${c}" x2="${c + 10}" y2="${c}" stroke="#d6d8de" stroke-width="1"/>`;
+    s += `<line x1="${c}" y1="${c - 10}" x2="${c}" y2="${c + 10}" stroke="#d6d8de" stroke-width="1"/>`;
+    s += `<text x="${c}" y="12" fill="#8a8f9c" font-size="10" text-anchor="middle">higher</text>`;
+    s += `<text x="${c}" y="296" fill="#8a8f9c" font-size="10" text-anchor="middle">lower</text>`;
+    s += `<text x="6" y="${c + 4}" fill="#8a8f9c" font-size="10">W</text>`;
+    s += `<text x="294" y="${c + 4}" fill="#8a8f9c" font-size="10" text-anchor="end">E</text>`;
+    // Mount axis: above the pole when alt > 0, west (left) when az > 0.
+    const x = c - az * k, y = c - alt * k;
+    const aligned = Math.hypot(alt, az) < 1;
+    s += `<g class="truth"><circle cx="${x}" cy="${y}" r="5" fill="${aligned ? '#6fae7c' : '#e0a040'}"/></g>`;
+    svg.innerHTML = s;
+  }
+
+  async function refresh() {
+    try {
+      const r = await fetch('/sim/state');
+      if (!r.ok) throw new Error(await r.text());
+      const d = await r.json();
+      $('conn').innerHTML = d.error ? `<b class="bad">${d.error}</b>` : '<b class="ok">simulator connected</b>';
+      const m = d.mount || {}, cam = d.camera || {};
+      $('m-ra').textContent = hms(m.ra_h);
+      $('m-dec').textContent = dms(m.dec);
+      $('m-ha').textContent = m.ha_h == null ? '–' : `${m.ha_h >= 0 ? '+' : '−'}${Math.abs(m.ha_h).toFixed(2)} h`;
+      $('m-status').textContent = m.status ?? '–';
+      $('m-pier').textContent = m.pier ?? '–';
+      $('m-lst').textContent = hms(d.lst_h);
+      $('c-ra').textContent = cam.ra_deg == null ? '–' : hms(cam.ra_deg / 15);
+      $('c-dec').textContent = dms(cam.dec_deg);
+      $('c-off').textContent = cam.offset_from_reported_arcmin == null ? '–' : `${cam.offset_from_reported_arcmin.toFixed(1)}′`;
+      $('c-idx').textContent = `RA ${arcmin(d.index_ra_arcmin)}  Dec ${arcmin(d.index_dec_arcmin)}`;
+      const alt = d.polar_alt_arcmin, az = d.polar_az_arcmin, tot = Math.hypot(alt, az);
+      $('p-alt').textContent = `${arcmin(alt)} ${alt > 0 ? 'above' : 'below'}`;
+      $('p-az').textContent = `${Math.abs(az).toFixed(1)}′ ${az > 0 ? 'west' : 'east'}`;
+      const tEl = $('p-tot'); tEl.textContent = `${tot.toFixed(1)}′`;
+      tEl.className = tot < 1 ? 'ok' : '';
+      drawReticle(alt, az);
+      if (!d.latitude && !d.longitude) msg('No site set yet: set the location in the app (Settings) so LST and the knob axes are right.');
+    } catch (e) {
+      $('conn').innerHTML = `<b class="bad">backend unreachable</b>`;
+    }
+  }
+
+  document.querySelectorAll('[data-knob]').forEach(b => b.addEventListener('click', async () => {
+    const step = parseFloat($('step').value) * parseFloat(b.dataset.sign);
+    const body = b.dataset.knob === 'alt' ? { d_alt_arcmin: step } : { d_az_arcmin: step };
+    try { await call('/sim/polar_error', body); msg(`Turned ${b.textContent.trim()} by ${Math.abs(step)}′`); refresh(); }
+    catch (e) { msg(e.message); }
+  }));
+
+  $('home').addEventListener('click', async () => {
+    $('home').disabled = true; msg('Slewing home…');
+    try { await call('/sim/home'); msg('At home. Start polar alignment in the app.'); }
+    catch (e) { msg(e.message); }
+    $('home').disabled = false; refresh();
+  });
+
+  $('reset').addEventListener('click', async () => {
+    try { await call('/sim/reset'); msg('Errors reset to the start-up values.'); refresh(); } catch (e) { msg(e.message); }
+  });
+
+  $('random').addEventListener('click', async () => {
+    const r = () => (Math.random() < 0.5 ? -1 : 1) * (10 + Math.random() * 50);
+    try {
+      await call('/sim/polar_error', { alt_arcmin: +r().toFixed(1), az_arcmin: +r().toFixed(1) });
+      $('hide').checked = true; applyHide(); msg('New random polar error (hidden). Align it with the app, then untick Hide truth.');
+      refresh();
+    } catch (e) { msg(e.message); }
+  });
+
+  function applyHide() {
+    document.body.classList.toggle('hidden-truth', $('hide').checked);
+    store.set('astropi-sim-hide', $('hide').checked ? '1' : '0');
+  }
+  $('hide').checked = store.get('astropi-sim-hide') === '1';
+  $('hide').addEventListener('change', applyHide);
+  applyHide();
+
+  refresh();
+  setInterval(refresh, 1500);
+})();
+</script>
+</body>
+</html>

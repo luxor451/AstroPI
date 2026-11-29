@@ -46,7 +46,7 @@ use routes::mount::{
 use routes::polar_align::{polar_capture_solve, polar_rotate_ra};
 use routes::sequence::{handle_pause, handle_start_sequence, handle_stop};
 use routes::settings::{get_location, get_settings, update_location, update_settings};
-use routes::sim::{sim_polar_error, sim_reset, sim_state};
+use routes::sim::{sim_home, sim_page, sim_polar_error, sim_reset, sim_state};
 use routes::status::{handle_status, ping, receive_command, sse_events};
 use routes::system::{handle_reboot, handle_shutdown, update_time};
 
@@ -264,7 +264,9 @@ async fn main() -> std::io::Result<()> {
             .service(guider_profile_save)
             .service(guider_frame)
             // Simulation controls (404 unless ASTROPI_SIM=1)
+            .service(sim_page)
             .service(sim_state)
+            .service(sim_home)
             .service(sim_polar_error)
             .service(sim_reset)
     })

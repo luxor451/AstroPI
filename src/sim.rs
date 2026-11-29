@@ -182,10 +182,6 @@ fn update_model(f: impl FnOnce(&mut SimState)) -> SimState {
     *m
 }
 
-pub fn state() -> SimState {
-    model()
-}
-
 /// Restore the start-up errors (env defaults); keeps the site.
 pub fn reset() -> SimState {
     update_model(|m| *m = initial_errors((m.latitude, m.longitude)))
@@ -413,6 +409,85 @@ pub fn stop_phd2() {
     }
 }
 
+// ── Truth for the control page ───────────────────────────────────────────────
+
+/// Ask the simulated mount where it thinks it points. A fresh INDI connection
+/// keeps this independent of `AppState`'s locks and survives INDI restarts.
+async fn read_sim_mount() -> Result<MountView, String> {
+    let client = IndiClient::new("localhost", INDI_PORT, SIM_MOUNT_DEVICE, None)
+        .await
+        .map_err(|e| format!("simulated mount not reachable: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let props = client.list_properties().await;
+        if props.iter().any(|p| p == "EQUATORIAL_EOD_COORD")
+            && props.iter().any(|p| p == "TELESCOPE_PIER_SIDE")
+        {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("simulated mount did not report its coordinates (is it connected?)".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (ra_h, dec) = client.get_coordinates().await;
+    Ok(MountView {
+        ra_h,
+        dec,
+        status: client.get_mount_status().await,
+        pier: client.get_pier_side().await,
+    })
+}
+
+/// Everything the control page shows: the model state, what the mount reports,
+/// and where the camera really points.
+pub async fn snapshot() -> serde_json::Value {
+    let m = model();
+    let mut v = serde_json::to_value(m).unwrap_or_default();
+    let lst = lst_deg(m.longitude);
+    v["lst_h"] = (lst / 15.0).into();
+    match read_sim_mount().await {
+        Ok(mount) => {
+            let (t_ra, t_dec) = true_pointing_j2000(mount.ra_h, mount.dec);
+            let (r_ra, r_dec) = eod_to_j2000(mount.ra_h * 15.0, mount.dec);
+            let sep = {
+                let (a, b) = (v3(t_ra, t_dec), v3(r_ra, r_dec));
+                (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0).acos().to_degrees() * 60.0
+            };
+            v["mount"] = serde_json::json!({
+                "ra_h": mount.ra_h,
+                "dec": mount.dec,
+                "ha_h": wrap180(lst - mount.ra_h * 15.0) / 15.0,
+                "status": mount.status,
+                "pier": mount.pier.to_string(),
+            });
+            v["camera"] = serde_json::json!({
+                "ra_deg": t_ra,
+                "dec_deg": t_dec,
+                "offset_from_reported_arcmin": sep,
+            });
+        }
+        Err(e) => v["error"] = e.into(),
+    }
+    v
+}
+
+/// The mount was put back in its mechanical home position: syncs are forgotten,
+/// so the camera is off the RA axis again by the start-up index error. Keeps the
+/// polar error (the knobs did not move).
+pub fn rehome() -> SimState {
+    update_model(|m| {
+        let init = initial_errors((m.latitude, m.longitude));
+        m.index_ra_arcmin = init.index_ra_arcmin;
+        m.index_dec_arcmin = init.index_dec_arcmin;
+    })
+}
+
+/// LST in hours for the site the sim knows (for the home GoTo).
+pub fn lst_hours() -> f64 {
+    lst_deg(model().longitude) / 15.0
+}
+
 // ── Simulated camera ────────────────────────────────────────────────────────
 
 static FRAME_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -450,32 +525,8 @@ impl SimCamera {
         (self.width, self.height)
     }
 
-    /// Ask the simulated mount where it points. A fresh INDI connection per frame
-    /// keeps this independent of `AppState`'s locks and survives INDI restarts.
     async fn read_mount(&self) -> Result<MountView, String> {
-        let client = IndiClient::new("localhost", INDI_PORT, SIM_MOUNT_DEVICE, None)
-            .await
-            .map_err(|e| format!("simulated mount not reachable: {e}"))?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let props = client.list_properties().await;
-            if props.iter().any(|p| p == "EQUATORIAL_EOD_COORD")
-                && props.iter().any(|p| p == "TELESCOPE_PIER_SIDE")
-            {
-                break;
-            }
-            if Instant::now() > deadline {
-                return Err("simulated mount did not report its coordinates (is it connected?)".into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let (ra_h, dec) = client.get_coordinates().await;
-        Ok(MountView {
-            ra_h,
-            dec,
-            status: client.get_mount_status().await,
-            pier: client.get_pier_side().await,
-        })
+        read_sim_mount().await
     }
 
     /// Same contract as `CameraController::take_photo`: expose, write the raw into
