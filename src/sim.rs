@@ -333,9 +333,13 @@ pub fn phd2_home() -> PathBuf {
 
 /// Equipment profile: PHD2's Simulator camera guiding through "On-camera" (its
 /// simulated ST4 port), JSON-RPC server on (port 4400).
+/// `ConfigVersion` marks the config as existing, so PHD2 skips its first-light
+/// profile wizard; `StarMinHFD` is lowered because the Simulator's star is small
+/// at this plate scale and was otherwise dropped as "low HFD".
 const PHD2_SIM_PROFILE: &str = "\
 currentProfile=1
 ServerMode=1
+ConfigVersion=2001
 
 [profile/1]
 name=AstroPI Sim
@@ -349,6 +353,9 @@ LastMenuChoice=On-camera
 
 [profile/1/frame]
 focalLength=182
+
+[profile/1/guider]
+StarMinHFD=0.5
 ";
 
 /// (Re)start PHD2 for sim mode. The executable is `phd2` on `$PATH` unless
