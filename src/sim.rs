@@ -111,6 +111,11 @@ pub fn set_optics(focal_mm: f64, pixel_um: f64) {
     }
 }
 
+/// Pixel size the simulated sensor currently uses (follows the app settings).
+pub fn pixel_size_um() -> f64 {
+    OPTICS.lock().map(|o| o.pixel_um).unwrap_or(6.0)
+}
+
 // ── Mount model: where the scope really points vs what the mount reports ──
 //
 // Earth-fixed equatorial frame: e = vec(RA − LST, Dec), x = meridian, y = east,
@@ -438,6 +443,11 @@ impl SimCamera {
 
     pub fn model(&self) -> String {
         "AstroPI Simulated DSLR".to_string()
+    }
+
+    /// Sensor size in pixels (width, height).
+    pub fn sensor(&self) -> (u32, u32) {
+        (self.width, self.height)
     }
 
     /// Ask the simulated mount where it points. A fresh INDI connection per frame
