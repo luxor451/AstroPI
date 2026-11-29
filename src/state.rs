@@ -151,7 +151,7 @@ impl Default for GuideSettings {
 
 pub struct AppState {
     pub indi_client: RwLock<Option<eqmod_communication::IndiClient>>,
-    pub camera: Mutex<Option<camera_control::CameraController>>,
+    pub camera: Mutex<Option<crate::camera_device::Camera>>,
     pub event_sender: broadcast::Sender<String>,
     pub is_running: Arc<AtomicBool>,
     pub location: Mutex<Location>,

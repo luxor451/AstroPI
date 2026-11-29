@@ -1,6 +1,5 @@
 use actix_web::{post, web, HttpResponse, Responder};
 use serde::Deserialize;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use crate::capture_solve::{
@@ -77,7 +76,7 @@ pub async fn handle_start_sequence(
         iso,
         aperture: None,
         exposure_seconds: 0.0,
-        save_directory: PathBuf::from("/media/mmcblk1p1/astro_captures"),
+        save_directory: crate::sim::storage("astro_captures"),
     };
 
     data.is_running.store(true, Ordering::Relaxed);
@@ -253,7 +252,7 @@ pub async fn handle_start_sequence(
                                 iso,
                                 aperture: None,
                                 exposure_seconds: platesolving_exposure,
-                                save_directory: PathBuf::from("/media/mmcblk1p1/goto/captures"),
+                                save_directory: crate::sim::storage("goto/captures"),
                             };
                             if let Some(indi) = indi_ref {
                                 let _ = data_clone.phd2.stop_if_active(&data_clone.event_sender).await;

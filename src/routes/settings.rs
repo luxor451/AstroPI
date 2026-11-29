@@ -110,6 +110,7 @@ pub async fn update_settings(
     if let Some(ref cs) = payload.camera_settings {
         let mut settings = data.camera_settings.lock().await;
         *settings = cs.clone();
+        crate::sim::set_optics(cs.focal_length_mm, cs.pixel_size_micron);
     }
     if let Some(cl) = payload.closed_loop {
         let mut closed = data.closed_loop.lock().await;

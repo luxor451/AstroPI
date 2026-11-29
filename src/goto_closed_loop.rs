@@ -2,13 +2,12 @@ use core::f64;
 
 use crate::capture_solve::{capture_and_solve, CaptureSettings};
 use astro_pi_plate_solving::{CameraConfig, CoordinateEquatorial};
-use camera_control::CameraController;
+use crate::camera_device::Camera;
 use eqmod_communication::{IndiClient, IndiError};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::broadcast::Sender;
 
-const DEVICE_NAME: &str = "EQMod Mount";
 const PORT: u16 = 7624;
 const TARGET_TOLERANCE_ARCSEC: f64 = 100.0; // Tolerance for considering the goto successful
 const MAX_ITERATIONS: usize = 5; // Max iterations for closed-loop correction
@@ -20,7 +19,7 @@ pub async fn init_eqmod_goto(
     sender: Sender<String>,
 ) -> Result<IndiClient, IndiError> {
     // Connect to EQMOD via INDI
-    let indi_client = IndiClient::new("localhost", PORT, DEVICE_NAME, Some(sender)).await?;
+    let indi_client = IndiClient::new("localhost", PORT, crate::sim::mount_device(), Some(sender)).await?;
     indi_client.connect().await?;
     indi_client
         .init_date_pos(latitude, longitude, elevation)
@@ -30,7 +29,7 @@ pub async fn init_eqmod_goto(
 
 pub async fn goto_closed_loop(
     client: &IndiClient,
-    camera: Option<&CameraController>,
+    camera: Option<&Camera>,
     setting: CaptureSettings,
     target_pos: CoordinateEquatorial,
     close_loop: bool,
@@ -131,10 +130,13 @@ pub async fn goto_closed_loop(
         let ddec_deg = target_dec - solved_dec;
         distance_arcsec = dra_deg.hypot(ddec_deg) * 3600.0;
 
+        let (before_ra, before_dec) = client.get_coordinates().await;
         if let Err(e) = client.sync(solved_ra, solved_dec).await {
             let msg = format!("Warning: sync failed: {}", e);
             eprintln!("{}", msg);
             let _ = sender.send(msg);
+        } else {
+            crate::sim::note_sync(before_ra, before_dec, solved_ra, solved_dec);
         }
 
         tokio::time::sleep(std::time::Duration::from_millis(250)).await; // Wait for mount to process sync

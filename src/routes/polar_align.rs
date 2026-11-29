@@ -1,7 +1,6 @@
 use actix_web::{post, web, HttpResponse, Responder};
 use astro_pi_plate_solving::CoordinateEquatorial;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use crate::capture_solve::{capture_and_solve, CaptureSettings};
@@ -57,7 +56,7 @@ pub async fn polar_capture_solve(data: web::Data<AppState>) -> impl Responder {
         iso,
         aperture: None,
         exposure_seconds: exposure,
-        save_directory: PathBuf::from("/media/mmcblk1p1/polar_tmp"),
+        save_directory: crate::sim::storage("polar_tmp"),
     };
 
     let _ = data.event_sender.send(format!(

@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use camera_control::CameraController;
+use crate::camera_device::Camera;
 
 use crate::astrometry_solver::raw_to_jpeg_fast;
 use crate::state::AppState;
@@ -84,7 +84,7 @@ pub async fn take_preview(
         iso, exposure_seconds, aperture
     ));
 
-    let preview_dir = PathBuf::from("/media/mmcblk1p1/previews");
+    let preview_dir = crate::sim::storage("previews");
     if !preview_dir.exists() {
         if let Err(e) = std::fs::create_dir_all(&preview_dir) {
             eprintln!("Failed to create preview directory: {}", e);
@@ -259,6 +259,8 @@ pub async fn handle_update_camera_settings(
         settings.bitdepth = v.parse().unwrap_or(settings.bitdepth);
     }
 
+    crate::sim::set_optics(settings.focal_length_mm, settings.pixel_size_micron);
+
     println!(
         "Updated settings: ISO={}, Plate Expose={}, Pixel Size={}μm, Focal Length={}mm, Bitdepth={}",
         settings.iso, settings.platesolving_exposure,
@@ -288,7 +290,7 @@ pub async fn handle_connect_camera(data: web::Data<AppState>) -> impl Responder 
         return HttpResponse::Ok().body("Camera already connected");
     }
 
-    match CameraController::connect().await {
+    match Camera::connect().await {
         Ok(c) => {
             let model = c.model().await.replace(' ', "_");
             {

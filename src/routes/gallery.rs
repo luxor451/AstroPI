@@ -2,6 +2,7 @@ use actix_web::{get, post, web, HttpResponse, Responder};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 
 use astro_pi_plate_solving::CoordinateEquatorial;
@@ -11,10 +12,10 @@ use crate::state::AppState;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-const CAPTURES_ROOT: &str = "/media/mmcblk1p1/astro_captures";
-const THUMB_CACHE: &str = "/media/mmcblk1p1/.thumbnails";
-const PREVIEW_DIR: &str = "/media/mmcblk1p1/.previews";
-const FITS_DIR: &str = "/media/mmcblk1p1/fits";
+static CAPTURES_ROOT: LazyLock<PathBuf> = LazyLock::new(|| crate::sim::storage("astro_captures"));
+static THUMB_CACHE: LazyLock<PathBuf> = LazyLock::new(|| crate::sim::storage(".thumbnails"));
+static PREVIEW_DIR: LazyLock<PathBuf> = LazyLock::new(|| crate::sim::storage(".previews"));
+static FITS_DIR: LazyLock<PathBuf> = LazyLock::new(|| crate::sim::storage("fits"));
 const RAW_TOOLS: &str = "scripts/raw_tools.py";
 
 fn raw_ext(ext: &str) -> bool {
@@ -164,7 +165,7 @@ fn build_folder(abs_path: &Path, base: &Path) -> GalleryFolder {
             // check if a .fits counterpart exists
             let fits_exists = if raw_ext(&ext) {
                 let fits_name = path.file_stem().unwrap_or_default().to_string_lossy();
-                PathBuf::from(FITS_DIR)
+                FITS_DIR.clone()
                     .join(format!("{fits_name}.fits"))
                     .exists()
             } else {
@@ -201,7 +202,7 @@ fn build_folder(abs_path: &Path, base: &Path) -> GalleryFolder {
 /// GET /gallery/files — returns the full folder tree under imgs/astro_captures/
 #[get("/gallery/files")]
 pub async fn gallery_files() -> impl Responder {
-    let root = PathBuf::from(CAPTURES_ROOT);
+    let root = CAPTURES_ROOT.clone();
     if !root.exists() {
         return HttpResponse::Ok().json(GalleryFolder {
             name: "astro_captures".into(),
@@ -219,7 +220,7 @@ pub async fn gallery_files() -> impl Responder {
 pub async fn gallery_thumbnail(query: web::Query<PathQuery>) -> impl Responder {
     // Sanitise path: must stay within CAPTURES_ROOT
     let rel = query.path.trim_start_matches('/').replace("..", "");
-    let abs = PathBuf::from(CAPTURES_ROOT).join(&rel);
+    let abs = CAPTURES_ROOT.clone().join(&rel);
 
     if !abs.exists() {
         return HttpResponse::NotFound().body("File not found");
@@ -227,13 +228,13 @@ pub async fn gallery_thumbnail(query: web::Query<PathQuery>) -> impl Responder {
 
     // Cache key: flat filename under .thumbnails/
     let cache_name = rel.replace(['/', '\\'], "_") + ".jpg";
-    let cache_path = PathBuf::from(THUMB_CACHE).join(&cache_name);
+    let cache_path = THUMB_CACHE.clone().join(&cache_name);
 
     // For FITS files: if a fresher companion JPEG exists in PREVIEW_DIR,
     // invalidate the thumbnail cache so the correct-colour version is regenerated.
     if cache_path.exists() {
         let preview_jpg =
-            PathBuf::from(PREVIEW_DIR).join(PathBuf::from(&rel).with_extension("jpg"));
+            PREVIEW_DIR.clone().join(PathBuf::from(&rel).with_extension("jpg"));
         if preview_jpg.exists() {
             let cache_mt = cache_path.metadata().ok().and_then(|m| m.modified().ok());
             let preview_mt = preview_jpg.metadata().ok().and_then(|m| m.modified().ok());
@@ -268,13 +269,13 @@ pub async fn gallery_thumbnail(query: web::Query<PathQuery>) -> impl Responder {
 #[get("/gallery/preview")]
 pub async fn gallery_preview(query: web::Query<PreviewQuery>) -> impl Responder {
     let rel = query.path.trim_start_matches('/').replace("..", "");
-    let abs = PathBuf::from(CAPTURES_ROOT).join(&rel);
+    let abs = CAPTURES_ROOT.clone().join(&rel);
 
     // Also allow fetching from FITS_DIR
     let abs = if abs.exists() {
         abs
     } else {
-        let alt = PathBuf::from(FITS_DIR).join(&rel);
+        let alt = FITS_DIR.clone().join(&rel);
         if alt.exists() {
             alt
         } else {
@@ -311,7 +312,7 @@ pub async fn gallery_preview(query: web::Query<PreviewQuery>) -> impl Responder 
 #[post("/gallery/convert_fits")]
 pub async fn gallery_convert_fits(body: web::Json<ConvertPayload>) -> impl Responder {
     let rel = body.path.trim_start_matches('/').replace("..", "");
-    let abs = PathBuf::from(CAPTURES_ROOT).join(&rel);
+    let abs = CAPTURES_ROOT.clone().join(&rel);
 
     if !abs.exists() {
         return HttpResponse::NotFound().body("Source file not found");
@@ -322,9 +323,9 @@ pub async fn gallery_convert_fits(body: web::Json<ConvertPayload>) -> impl Respo
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let fits_path = PathBuf::from(FITS_DIR).join(format!("{stem}.fits"));
+    let fits_path = FITS_DIR.clone().join(format!("{stem}.fits"));
 
-    if let Err(e) = std::fs::create_dir_all(FITS_DIR) {
+    if let Err(e) = std::fs::create_dir_all(&*FITS_DIR) {
         return HttpResponse::InternalServerError().body(format!("Cannot create fits dir: {e}"));
     }
 
@@ -350,11 +351,11 @@ pub async fn gallery_convert_fits(body: web::Json<ConvertPayload>) -> impl Respo
 
 /// Resolve a FITS path: look in CAPTURES_ROOT first (sequence output), then FITS_DIR (legacy).
 fn resolve_fits_path(rel: &str) -> Option<PathBuf> {
-    let p1 = PathBuf::from(CAPTURES_ROOT).join(rel);
+    let p1 = CAPTURES_ROOT.clone().join(rel);
     if p1.exists() {
         return Some(p1);
     }
-    let p2 = PathBuf::from(FITS_DIR).join(rel);
+    let p2 = FITS_DIR.clone().join(rel);
     if p2.exists() {
         return Some(p2);
     }
@@ -388,7 +389,7 @@ pub async fn gallery_download(query: web::Query<PathQuery>) -> impl Responder {
             None => return HttpResponse::NotFound().body("File not found"),
         }
     } else {
-        PathBuf::from(CAPTURES_ROOT).join(&rel)
+        CAPTURES_ROOT.clone().join(&rel)
     };
 
     if !abs.exists() {
@@ -432,7 +433,7 @@ pub async fn gallery_delete_folder(body: web::Json<DeletePayload>) -> impl Respo
     if rel.is_empty() {
         return HttpResponse::BadRequest().body("Cannot delete root captures directory");
     }
-    let abs = PathBuf::from(CAPTURES_ROOT).join(&rel);
+    let abs = CAPTURES_ROOT.clone().join(&rel);
     if !abs.exists() {
         return HttpResponse::NotFound().body("Folder not found");
     }
@@ -449,7 +450,7 @@ pub async fn gallery_delete_folder(body: web::Json<DeletePayload>) -> impl Respo
 #[post("/gallery/delete")]
 pub async fn gallery_delete(body: web::Json<DeletePayload>) -> impl Responder {
     let rel = body.path.trim_start_matches('/').replace("..", "");
-    let abs = PathBuf::from(CAPTURES_ROOT).join(&rel);
+    let abs = CAPTURES_ROOT.clone().join(&rel);
 
     if !abs.exists() {
         return HttpResponse::NotFound().body("File not found");
@@ -457,9 +458,9 @@ pub async fn gallery_delete(body: web::Json<DeletePayload>) -> impl Responder {
 
     // Remove thumbnail cache and companion preview JPEG from PREVIEW_DIR.
     let cache_name = rel.replace(['/', '\\'], "_") + ".jpg";
-    let _ = std::fs::remove_file(PathBuf::from(THUMB_CACHE).join(cache_name));
+    let _ = std::fs::remove_file(THUMB_CACHE.clone().join(cache_name));
     let _ = std::fs::remove_file(
-        PathBuf::from(PREVIEW_DIR).join(PathBuf::from(&rel).with_extension("jpg")),
+        PREVIEW_DIR.clone().join(PathBuf::from(&rel).with_extension("jpg")),
     );
 
     match std::fs::remove_file(&abs) {
@@ -506,7 +507,7 @@ pub async fn gallery_platesolve(
     data: web::Data<AppState>,
 ) -> impl Responder {
     let rel = body.path.trim_start_matches('/').replace("..", "");
-    let abs = PathBuf::from(CAPTURES_ROOT).join(&rel);
+    let abs = CAPTURES_ROOT.clone().join(&rel);
 
     if !abs.exists() {
         return HttpResponse::Ok().json(PlateSolveResponse {

@@ -1,6 +1,5 @@
 use actix_web::{post, web, HttpResponse, Responder};
 use serde::Deserialize;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use crate::capture_solve::{make_initial_guess, CaptureSettings};
@@ -102,7 +101,7 @@ pub async fn handle_goto(
         iso: settings.iso,
         aperture: None,
         exposure_seconds: settings.platesolving_exposure,
-        save_directory: PathBuf::from("/media/mmcblk1p1/goto/captures"),
+        save_directory: crate::sim::storage("goto/captures"),
     };
     let cam_config = settings.to_camera_config();
     drop(settings);
@@ -385,7 +384,7 @@ pub async fn handle_restart_indi(data: web::Data<AppState>) -> impl Responder {
         .event_sender
         .send("Starting new INDI server...".to_string());
     match std::process::Command::new("indiserver")
-        .args(["indi_eqmod_telescope", "indi_v4l2_ccd"])
+        .args(crate::sim::indi_drivers())
         .spawn()
     {
         Ok(child) => {

@@ -18,7 +18,7 @@ use crate::astrometry_solver::{raw_to_jpeg_fast, solve_with_astrometry};
 use crate::goto_closed_loop::goto_closed_loop;
 use crate::phd2_client::Phd2Client;
 use crate::state::GuideSettings;
-use camera_control::CameraController;
+use crate::camera_device::Camera;
 use eqmod_communication::IndiClient;
 use serde::Deserialize;
 
@@ -69,7 +69,7 @@ impl Default for CaptureSettings {
             iso: 6400,
             aperture: None,
             exposure_seconds: 5.0,
-            save_directory: PathBuf::from("/media/mmcblk1p1/astro_captures"),
+            save_directory: crate::sim::storage("astro_captures"),
         }
     }
 }
@@ -88,10 +88,10 @@ impl Default for CaptureSettings {
 /// # Example
 /// ```no_run
 /// use astro_pi_plate_solving::{CoordinateEquatorial, RaHoursMinutesSeconds, Arcdegrees};
-/// use dslr_communication::CameraController;
+/// use dslr_communication::Camera;
 /// use AstroPI::capture_solve::{capture_and_solve, CaptureSettings};
 ///
-/// let camera = CameraController::connect().unwrap();
+/// let camera = Camera::connect().unwrap();
 /// let initial_guess = CoordinateEquatorial::new(
 ///     RaHoursMinutesSeconds::new(14, 3, 26.0),  // M101 RA
 ///     Arcdegrees::new(54, 20, 57.0),             // M101 Dec
@@ -102,7 +102,7 @@ impl Default for CaptureSettings {
 /// println!("Actual position: RA={}, Dec={}", result.solution.optical_axis_ra, result.solution.optical_axis_dec);
 /// ```
 pub async fn capture_and_solve(
-    camera: &CameraController,
+    camera: &Camera,
     initial_guess: &CoordinateEquatorial,
     settings: &CaptureSettings,
     cam_config: &CameraConfig,
@@ -189,7 +189,7 @@ pub async fn capture_and_solve(
 #[allow(dead_code)]
 /// Capture and solve with default settings
 pub async fn capture_and_solve_quick(
-    camera: &CameraController,
+    camera: &Camera,
     initial_guess: &CoordinateEquatorial,
 ) -> Result<CaptureAndSolveResult, Box<dyn std::error::Error>> {
     capture_and_solve(
@@ -236,7 +236,7 @@ pub struct MeridianFlipConfig {
 }
 
 pub async fn run_sequence(
-    camera: &CameraController,
+    camera: &Camera,
     settings: &CaptureSettings,
     sequence: &[SequenceItem],
     target: &str,
@@ -443,7 +443,7 @@ pub async fn run_sequence(
                         iso: settings.iso,
                         aperture: None,
                         exposure_seconds: recenter_platesolve_secs,
-                        save_directory: PathBuf::from("/media/mmcblk1p1/goto/captures"),
+                        save_directory: crate::sim::storage("goto/captures"),
                     };
 
                     let rc_coord = CoordinateEquatorial::from_radians(

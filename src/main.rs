@@ -1,9 +1,11 @@
 mod astrometry_solver;
+mod camera_device;
 mod capture_solve;
 mod goto_closed_loop;
 mod phd2_client;
 mod phd2_config;
 mod routes;
+mod sim;
 mod state;
 
 use actix_cors::Cors;
@@ -12,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
-use camera_control::CameraController;
+use camera_device::Camera;
 use goto_closed_loop::init_eqmod_goto;
 use state::{
     AppState, BackendSequenceState, CameraGlobalSettings, GuideSettings, Location, SequenceOptions,
@@ -45,9 +47,16 @@ use routes::system::{handle_reboot, handle_shutdown, update_time};
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    if sim::enabled() {
+        println!(
+            "*** SIMULATION MODE: mount = INDI {}, camera = sky-survey simulator, storage = {} ***",
+            sim::SIM_MOUNT_DEVICE,
+            sim::storage_root().display()
+        );
+    }
     println!("Starting INDI server...");
     let indi_process = std::process::Command::new("indiserver")
-        .args(["indi_eqmod_telescope", "indi_v4l2_ccd"])
+        .args(crate::sim::indi_drivers())
         .spawn()
         .expect("Failed to start INDI server");
 
@@ -58,7 +67,7 @@ async fn main() -> std::io::Result<()> {
     let (tx, _rx) = broadcast::channel(100);
     let phd2 = phd2_client::Phd2Client::new(tx.clone());
 
-    let camera = match CameraController::connect().await {
+    let camera = match Camera::connect().await {
         Ok(c) => {
             println!("Camera connected successfully.");
             let _ = tx.send("Camera connected successfully.".to_string());
@@ -111,7 +120,11 @@ async fn main() -> std::io::Result<()> {
 
     std::fs::create_dir_all("imgs/livefeed").expect("Failed to create imgs/ directory");
 
-    println!("Starting server at http://0.0.0.0:8080");
+    let port: u16 = std::env::var("ASTROPI_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080);
+    println!("Starting server at http://0.0.0.0:{port}");
 
     HttpServer::new(move || {
         let cors = Cors::permissive();
@@ -187,7 +200,7 @@ async fn main() -> std::io::Result<()> {
             .service(guider_profile_save)
             .service(guider_frame)
     })
-    .bind(("0.0.0.0", 8080))?
+    .bind(("0.0.0.0", port))?
     .run()
     .await
 }
