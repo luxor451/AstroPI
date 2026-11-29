@@ -44,9 +44,9 @@ def _raw_to_pil(input_path: str, half_size: bool = False):
 def _read_fits(path: str):
     """Read a FITS file without astropy. Returns (data_array, header_dict).
 
-    Supports BITPIX 16 (int16) and -32 (float32).  Applies BZERO / BSCALE.
+    Supports BITPIX 8 (uint8), 16 (int16), 32 (int32), -32 (float32), -64 (float64),
+    and NAXIS=2 (mono/Bayer) or NAXIS=3 (RGB cube). Applies BZERO / BSCALE.
     """
-    import struct
     keywords: dict = {}
     header_blocks = 0
     found_end = False
@@ -83,24 +83,35 @@ def _read_fits(path: str):
 
         f.seek(header_blocks * 2880)
         bitpix = int(keywords.get('BITPIX', 16))
+        naxis = int(keywords.get('NAXIS', 2))
         w = int(keywords.get('NAXIS1', 0))
         h = int(keywords.get('NAXIS2', 0))
-        n = w * h
-        if bitpix == 16:
-            data = np.frombuffer(f.read(n * 2), dtype='>i2').astype(np.float32)
-        elif bitpix == -32:
-            data = np.frombuffer(f.read(n * 4), dtype='>f4').astype(np.float32)
-        elif bitpix == 32:
-            data = np.frombuffer(f.read(n * 4), dtype='>i4').astype(np.float32)
-        else:
+        c = int(keywords.get('NAXIS3', 1)) if naxis >= 3 else 1
+        n = w * h * c
+        dtype_map = {
+            8: 'u1',
+            16: '>i2',
+            32: '>i4',
+            -32: '>f4',
+            -64: '>f8',
+        }
+        if bitpix not in dtype_map:
             raise ValueError(f'Unsupported BITPIX={bitpix}')
+        dt = np.dtype(dtype_map[bitpix])
+        data = np.frombuffer(f.read(n * dt.itemsize), dtype=dt).astype(np.float32)
 
     bscale = float(keywords.get('BSCALE', 1.0))
-    bzero  = float(keywords.get('BZERO',  0.0))
+    bzero = float(keywords.get('BZERO', 0.0))
     if bscale != 1.0:
         data *= bscale
     if bzero != 0.0:
         data += bzero
+    if naxis >= 3 and c > 1:
+        # FITS NAXIS=3 stores planes sequentially: (C, H, W) -> (H, W, C)
+        arr = data.reshape(c, h, w)
+        if c >= 3:
+            return np.transpose(arr[:3], (1, 2, 0)), keywords
+        return arr[0], keywords
     return data.reshape(h, w), keywords
 
 
@@ -204,13 +215,51 @@ def _make_companion_jpeg(fits_path: str) -> bool:
     return False
 
 
+def _fits_array_to_pil(data: np.ndarray, kw: dict,
+                       stretch_lo: float = 0.1, stretch_hi: float = 99.9,
+                       apply_gamma: bool = False):
+    """Convert a FITS pixel array + header keywords into a stretched PIL Image."""
+    from PIL import Image
+
+    if data.ndim == 3 and data.shape[2] >= 3:
+        out = np.empty((data.shape[0], data.shape[1], 3), dtype=np.uint8)
+        for c in range(3):
+            out[:, :, c] = _stretch(data[:, :, c], stretch_lo, stretch_hi)
+        if apply_gamma:
+            out = np.clip(((out.astype(np.float32) / 255.0) ** 0.55) * 255.0, 0, 255).astype(np.uint8)
+        return Image.fromarray(out, mode='RGB')
+
+    bayerpat = str(kw.get('BAYERPAT', '')).strip().upper()
+    if bayerpat in ('RGGB', 'BGGR', 'GRBG', 'GBRG'):
+        arr16 = np.clip(data, 0, 65535).astype(np.uint16)
+        rgb = _debayer_2x2(arr16, bayerpat).astype(np.float32)
+        wb_r = float(kw.get('WB_RED', 1.5))
+        wb_b = float(kw.get('WB_BLUE', 1.3))
+        rgb[:, :, 0] *= wb_r
+        rgb[:, :, 2] *= wb_b
+        rgb = np.clip(rgb, 0, 65535)
+        out = np.empty(rgb.shape, dtype=np.uint8)
+        for c in range(3):
+            out[:, :, c] = _stretch(rgb[:, :, c], stretch_lo, stretch_hi)
+        if apply_gamma:
+            out = np.clip(((out.astype(np.float32) / 255.0) ** 0.65) * 255.0, 0, 255).astype(np.uint8)
+        return Image.fromarray(out, mode='RGB')
+
+    stretched = _stretch(data, stretch_lo, stretch_hi)
+    if apply_gamma:
+        med = float(np.median(stretched))
+        if med < 64.0:
+            stretched = np.clip(((stretched.astype(np.float32) / 255.0) ** 0.55) * 255.0, 0, 255).astype(np.uint8)
+    return Image.fromarray(stretched, mode='L')
+
+
 def _fits_to_pil(input_path: str, stretch_lo: float = 0.1, stretch_hi: float = 99.9):
     """Return a PIL Image for a FITS file.
 
     Priority:
       1. Companion JPEG in imgs/.previews/ (rawpy-processed, exact camera colours).
       2. If missing but a sibling RAW still exists, generate the companion then use it.
-      3. Fall back to WB-corrected debayer + percentile stretch (slightly green).
+      3. Fall back to FITS data stretch/debayer.
     """
     from PIL import Image
     companion = _preview_jpeg_path(input_path)
@@ -219,23 +268,8 @@ def _fits_to_pil(input_path: str, stretch_lo: float = 0.1, stretch_hi: float = 9
     if companion.exists():
         return Image.open(str(companion))
 
-    # No rawpy source available — best-effort from FITS data.
     data, kw = _read_fits(input_path)
-    bayerpat = str(kw.get('BAYERPAT', '')).strip().upper()
-    if bayerpat in ('RGGB', 'BGGR', 'GRBG', 'GBRG'):
-        arr16 = np.clip(data, 0, 65535).astype(np.uint16)
-        rgb   = _debayer_2x2(arr16, bayerpat).astype(np.float32)
-        wb_r  = float(kw.get('WB_RED',  2.0))
-        wb_b  = float(kw.get('WB_BLUE', 1.5))
-        rgb[:, :, 0] *= wb_r
-        rgb[:, :, 2] *= wb_b
-        rgb = np.clip(rgb, 0, 65535)
-        out = np.empty(rgb.shape, dtype=np.uint8)
-        for c in range(3):
-            out[:, :, c] = _stretch(rgb[:, :, c], stretch_lo, stretch_hi)
-        return Image.fromarray(out, mode='RGB')
-    stretched = _stretch(data, stretch_lo, stretch_hi)
-    return Image.fromarray(stretched, mode='L')
+    return _fits_array_to_pil(data, kw, stretch_lo, stretch_hi, apply_gamma=True)
 
 
 def _read_tiff_bayerpat(path: str, default: str = 'RGGB') -> str:
@@ -469,17 +503,14 @@ def cmd_preview(input_path: str, output_path: str,
 
 
 def cmd_snap_jpeg(input_path: str, output_path: str):
-    """Convert a RAW file to JPEG for preview/plate-solve, without dnglab.
+    """Convert a RAW or FITS/image file to JPEG for preview/plate-solve, without dnglab.
 
-    Fast path (Canon CR3 and most DSLRs): extract the camera-generated embedded
-    JPEG thumbnail directly — ~10-50 ms, zero debayering overhead.
-    Fallback: half-size rawpy postprocess — ~300-800 ms, still 10-40× faster
-    than the dnglab → rawloader path.
+    For FITS files (from INDI astro cameras), reads pixels directly via _read_fits,
+    applies auto-stretch (and Bayer debayering if BAYERPAT is set), saves JPEG, and
+    writes NAXIS1 to <output>.scale_factor.
 
-    Always writes a companion <output>.scale_factor file containing a single
-    float: the ratio (sensor_width / jpeg_width).  The plate-solve endpoint
-    multiplies the sensor pixel-scale by this factor so the solver receives the
-    correct arcsec/pixel value for the JPEG it is actually solving.
+    For DSLR RAW files: extracts the embedded JPEG thumbnail directly (~10-50 ms)
+    or falls back to half-size rawpy postprocess.
     """
     import rawpy, io
     from PIL import Image
@@ -487,6 +518,25 @@ def cmd_snap_jpeg(input_path: str, output_path: str):
     import time as _time
     t0 = _time.perf_counter()
     print(f"[snap_jpeg] input={input_path}", file=sys.stderr)
+
+    ext = Path(input_path).suffix.lower()
+    if ext in ('.fits', '.fit'):
+        data, kw = _read_fits(input_path)
+        full_w = int(kw.get('NAXIS1', data.shape[1]))
+        img = _fits_array_to_pil(data, kw, stretch_lo=0.5, stretch_hi=99.7, apply_gamma=True)
+        img.save(output_path, 'JPEG', quality=90)
+        print(f"[snap_jpeg] FITS rendered {img.size[0]}x{img.size[1]} sensor_width={full_w} "
+              f"{_time.perf_counter()-t0:.2f}s", file=sys.stderr)
+        _write_scale_factor(output_path, full_w)
+        return
+
+    if ext in ('.jpg', '.jpeg', '.png'):
+        with Image.open(input_path) as im:
+            rgb = im.convert('RGB')
+            full_w = rgb.size[0]
+            rgb.save(output_path, 'JPEG', quality=90)
+        _write_scale_factor(output_path, full_w)
+        return
 
     scale_factor = 1.0  # updated below once we know the output dimensions
 
@@ -729,6 +779,146 @@ def cmd_tiff(input_path: str, output_path: str,
     _write_fits_16bit(output_path, bayer, kw)
 
 
+def _format_fits_card(key: str, val, comment: str = '') -> str:
+    k = f'{key:<8}'[:8]
+    if isinstance(val, bool):
+        v = f"{'T' if val else 'F':>20}"
+    elif isinstance(val, int):
+        v = f'{val:>20d}'
+    elif isinstance(val, float):
+        v = f'{val:>20.10G}'
+    else:
+        s = str(val).replace("'", "''")
+        v = f"'{s:<18}'" if len(s) < 18 else f"'{s}'"
+    card = f'{k}= {v}'
+    if comment:
+        card = f'{card} / {comment}'
+    return card[:80].ljust(80)
+
+
+def cmd_enrich_fits(
+    fits_path: str,
+    object_name: str = '',
+    ra_deg: float = None,
+    dec_deg: float = None,
+    focal_mm: float = None,
+    pixel_size_um: float = None,
+    exptime_s: float = None,
+    gain: float = None,
+    offset: float = None,
+    instrument: str = '',
+    frame_type: str = '',
+):
+    """Inject session metadata cards into an existing FITS file in-place, preserving pixel data bit-for-bit."""
+    import os
+
+    with open(fits_path, 'rb') as f:
+        raw_bytes = f.read()
+
+    # Locate header end (36 cards per 2880-byte FITS block)
+    cards = []
+    existing_keys = set()
+    header_bytes_len = 0
+    found_end = False
+    pos = 0
+    while not found_end and pos + 2880 <= len(raw_bytes):
+        block = raw_bytes[pos:pos + 2880]
+        pos += 2880
+        header_bytes_len = pos
+        for i in range(36):
+            card = block[i * 80:(i + 1) * 80].decode('ascii', errors='replace')
+            key = card[:8].strip()
+            if key == 'END':
+                found_end = True
+                break
+            cards.append(card)
+            if len(card) >= 10 and card[8:10] == '= ' and key:
+                existing_keys.add(key)
+
+    if not found_end:
+        raise ValueError(f'Invalid FITS header (missing END card) in {fits_path}')
+
+    pixel_bytes = raw_bytes[header_bytes_len:]
+
+    # Session keywords: always update target/mount/optics/program; fill camera keys if missing.
+    always_set = [
+        ('PROGRAM', 'AstroPI', 'Capture software'),
+    ]
+    if object_name:
+        always_set.append(('OBJECT', object_name, 'Target object name'))
+    if frame_type:
+        always_set.append(('IMAGETYP', frame_type, 'Frame type'))
+    if focal_mm is not None and focal_mm > 0:
+        always_set.append(('FOCAL', float(focal_mm), '[mm] Telescope focal length'))
+        always_set.append(('FOCALLEN', float(focal_mm), '[mm] Telescope focal length'))
+    if ra_deg is not None:
+        ra_h = ra_deg / 15.0
+        ra_hms = '{:02.0f}:{:02.0f}:{:05.2f}'.format(
+            int(ra_h), int((ra_h % 1) * 60), ((ra_h * 60) % 1) * 60)
+        always_set.append(('RA', float(ra_deg), '[deg] Mount RA J2000'))
+        always_set.append(('OBJCTRA', ra_hms, 'Mount RA HH:MM:SS.ss'))
+    if dec_deg is not None:
+        sign = '+' if dec_deg >= 0 else '-'
+        adec = abs(dec_deg)
+        dec_dms = '{}{:02.0f}:{:02.0f}:{:04.1f}'.format(
+            sign, int(adec), int((adec % 1) * 60), ((adec * 60) % 1) * 60)
+        always_set.append(('DEC', float(dec_deg), '[deg] Mount Dec J2000'))
+        always_set.append(('OBJCTDEC', dec_dms, 'Mount Dec DD:MM:SS.s'))
+
+    fill_if_missing = []
+    if exptime_s is not None:
+        fill_if_missing.append(('EXPTIME', float(exptime_s), '[s] Exposure duration'))
+    if gain is not None:
+        fill_if_missing.append(('GAIN', float(gain), 'Camera gain'))
+    if offset is not None:
+        fill_if_missing.append(('OFFSET', float(offset), 'Camera offset'))
+    if instrument:
+        fill_if_missing.append(('INSTRUME', instrument, 'Camera model'))
+    if pixel_size_um is not None and pixel_size_um > 0:
+        fill_if_missing.append(('XPIXSZ', float(pixel_size_um), '[um] Pixel size X'))
+        fill_if_missing.append(('YPIXSZ', float(pixel_size_um), '[um] Pixel size Y'))
+
+    override_map = {k: _format_fits_card(k, v, c) for k, v, c in always_set}
+    new_cards = []
+    seen_override = set()
+    for card in cards:
+        k = card[:8].strip()
+        if len(card) >= 10 and card[8:10] == '= ' and k in override_map:
+            if k not in seen_override:
+                new_cards.append(override_map[k])
+                seen_override.add(k)
+        else:
+            new_cards.append(card)
+
+    for k, _, _ in always_set:
+        if k not in seen_override:
+            new_cards.append(override_map[k])
+            seen_override.add(k)
+
+    for k, v, c in fill_if_missing:
+        if k not in existing_keys and k not in seen_override:
+            new_cards.append(_format_fits_card(k, v, c))
+
+    new_cards.append(('END' + ' ' * 77)[:80])
+    while len(new_cards) % 36:
+        new_cards.append(' ' * 80)
+
+    tmp_path = fits_path + '.tmp'
+    with open(tmp_path, 'wb') as f:
+        f.write(''.join(new_cards).encode('ascii'))
+        f.write(pixel_bytes)
+    os.replace(tmp_path, fits_path)
+
+    # Best-effort companion JPEG for fast gallery thumbnails/previews
+    try:
+        data, kw = _read_fits(fits_path)
+        pil_img = _fits_array_to_pil(data, kw, stretch_lo=0.5, stretch_hi=99.7, apply_gamma=True)
+        pil_img.thumbnail((1920, 1920))
+        pil_img.convert('RGB').save(str(_preview_jpeg_path(fits_path)), 'JPEG', quality=85)
+    except Exception:
+        pass
+
+
 def cmd_fitshdr(input_path: str):
     """Print FITS header as JSON to stdout."""
     _, kw = _read_fits(input_path)
@@ -769,11 +959,16 @@ def _extract_stars_from_raw(image_path: str, max_stars: int = 300,
 
     if ext in ('.fits', '.fit'):
         data, _ = _read_fits(image_path)
+        if data.ndim == 3:
+            data = data[:, :, 1] if data.shape[2] >= 2 else data.mean(axis=2)
         h, w = data.shape
-        h2, w2 = h // DOWNSAMPLE, w // DOWNSAMPLE
-        gray = data[:h2*DOWNSAMPLE, :w2*DOWNSAMPLE] \
-                   .reshape(h2, DOWNSAMPLE, w2, DOWNSAMPLE).mean(axis=(1, 3))
-        scale_x = scale_y = float(DOWNSAMPLE)
+        ds = 4 if min(h, w) >= 1600 else (2 if min(h, w) >= 800 else 1)
+        h2, w2 = h // ds, w // ds
+        if ds > 1:
+            gray = data[:h2 * ds, :w2 * ds].reshape(h2, ds, w2, ds).mean(axis=(1, 3))
+        else:
+            gray = data.astype(np.float32)
+        scale_x = scale_y = float(ds)
     elif ext in ('.tif', '.tiff'):
         arr16 = _read_tiff_array(image_path)
         full_h, full_w = arr16.shape[:2]
@@ -1164,6 +1359,21 @@ if __name__ == '__main__':
             pixel_size_um = _opt_float(8),
             exptime_s     = _opt_float(9),
             iso           = _opt_int(10),
+        )
+    elif cmd == 'enrich_fits':
+        def _opt_float(idx): return float(sys.argv[idx]) if len(sys.argv) > idx and sys.argv[idx] else None
+        cmd_enrich_fits(
+            sys.argv[2],
+            object_name   = sys.argv[3] if len(sys.argv) > 3 else '',
+            ra_deg        = _opt_float(4),
+            dec_deg       = _opt_float(5),
+            focal_mm      = _opt_float(6),
+            pixel_size_um = _opt_float(7),
+            exptime_s     = _opt_float(8),
+            gain          = _opt_float(9),
+            offset        = _opt_float(10),
+            instrument    = sys.argv[11] if len(sys.argv) > 11 else '',
+            frame_type    = sys.argv[12] if len(sys.argv) > 12 else '',
         )
     elif cmd == 'snap_jpeg':
         cmd_snap_jpeg(sys.argv[2], sys.argv[3])

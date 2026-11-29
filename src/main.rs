@@ -1,6 +1,8 @@
 mod astrometry_solver;
+mod camera;
 mod capture_solve;
 mod goto_closed_loop;
+mod indi_camera;
 mod phd2_client;
 mod phd2_config;
 mod routes;
@@ -12,15 +14,18 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
-use camera_control::CameraController;
+use camera::{connect_from_settings, load_camera_config, save_camera_config};
 use goto_closed_loop::init_eqmod_goto;
+use indi_camera::{default_indi_fifo_path, spawn_indiserver, CORE_INDI_DRIVERS};
 use state::{
-    AppState, BackendSequenceState, CameraGlobalSettings, GuideSettings, Location, SequenceOptions,
+    AppState, BackendSequenceState, GuideSettings, Location, SequenceOptions,
 };
 
 use routes::camera::{
-    get_sequence_preview, get_snap_preview, handle_connect_camera, handle_disconnect_camera,
-    handle_update_camera_settings, start_livefeed, take_preview,
+    get_camera_info, get_sequence_preview, get_snap_preview, handle_camera_cooler,
+    handle_connect_camera, handle_disconnect_camera, handle_start_camera_driver,
+    handle_update_camera_settings, list_camera_drivers, list_indi_camera_devices, start_livefeed,
+    take_preview,
 };
 use routes::gallery::{
     gallery_convert_fits, gallery_delete, gallery_delete_folder, gallery_download, gallery_files,
@@ -45,23 +50,67 @@ use routes::system::{handle_reboot, handle_shutdown, update_time};
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    let mut saved_cam_settings = load_camera_config();
+    let indi_fifo_path = default_indi_fifo_path();
+
+    let is_local_indi = {
+        let h = saved_cam_settings.indi_host.trim();
+        h.is_empty() || h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+    };
+    let initial_indi_driver = if is_local_indi
+        && matches!(saved_cam_settings.backend.as_str(), "indi" | "auto")
+        && !saved_cam_settings.indi_driver.trim().is_empty()
+    {
+        Some(saved_cam_settings.indi_driver.trim().to_string())
+    } else {
+        None
+    };
+
     println!("Starting INDI server...");
-    let indi_process = std::process::Command::new("indiserver")
-        .args(["indi_eqmod_telescope", "indi_v4l2_ccd"])
-        .spawn()
+    let indi_process = spawn_indiserver(&indi_fifo_path, 7624, initial_indi_driver.as_deref())
         .expect("Failed to start INDI server");
 
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let mut active_indi_driver =
+        initial_indi_driver.filter(|d| !CORE_INDI_DRIVERS.contains(&d.as_str()));
+
+    tokio::time::sleep(std::time::Duration::from_secs(if active_indi_driver.is_some() {
+        2
+    } else {
+        1
+    }))
+    .await;
 
     println!("Initializing hardware...");
 
     let (tx, _rx) = broadcast::channel(100);
     let phd2 = phd2_client::Phd2Client::new(tx.clone());
 
-    let camera = match CameraController::connect().await {
+    let guide_cam_name =
+        tokio::task::spawn_blocking(|| phd2_config::read_phd2_profile().indi_camera)
+            .await
+            .ok();
+
+    let camera = match connect_from_settings(
+        &mut saved_cam_settings,
+        &indi_fifo_path,
+        &mut active_indi_driver,
+        guide_cam_name.as_deref(),
+        Some(tx.clone()),
+    )
+    .await
+    {
         Ok(c) => {
-            println!("Camera connected successfully.");
-            let _ = tx.send("Camera connected successfully.".to_string());
+            println!(
+                "Camera connected successfully ({}: {}).",
+                c.backend_name(),
+                saved_cam_settings.camera_model
+            );
+            let _ = tx.send(format!(
+                "Camera connected successfully ({}: {}).",
+                c.backend_name(),
+                saved_cam_settings.camera_model
+            ));
+            save_camera_config(&saved_cam_settings);
             Some(c)
         }
         Err(e) => {
@@ -72,6 +121,7 @@ async fn main() -> std::io::Result<()> {
             None
         }
     };
+    let active_indi_camera = camera.as_ref().and_then(|c| c.as_indi().cloned());
 
     let indi_client = match init_eqmod_goto(0.0, 0.0, 0.0, tx.clone()).await {
         Ok(c) => {
@@ -91,6 +141,9 @@ async fn main() -> std::io::Result<()> {
     let state = web::Data::new(AppState {
         indi_client: RwLock::new(indi_client),
         camera: Mutex::new(camera),
+        active_indi_camera: RwLock::new(active_indi_camera),
+        active_indi_camera_driver: Mutex::new(active_indi_driver),
+        indi_fifo_path,
         event_sender: tx,
         is_running: Arc::new(AtomicBool::new(false)),
         location: Mutex::new(Location {
@@ -99,7 +152,7 @@ async fn main() -> std::io::Result<()> {
             elevation: 0.0,
         }),
         indi_server_process: Mutex::new(Some(indi_process)),
-        camera_settings: Mutex::new(CameraGlobalSettings::default()),
+        camera_settings: Mutex::new(saved_cam_settings),
         closed_loop: Mutex::new(false),
         sequence_options: Mutex::new(SequenceOptions::default()),
         sequence_state: Mutex::new(BackendSequenceState::default()),
@@ -127,6 +180,11 @@ async fn main() -> std::io::Result<()> {
             .service(handle_disconnect_camera)
             .service(get_sequence_preview)
             .service(get_snap_preview)
+            .service(list_camera_drivers)
+            .service(list_indi_camera_devices)
+            .service(handle_start_camera_driver)
+            .service(get_camera_info)
+            .service(handle_camera_cooler)
             // Mount
             .service(handle_goto)
             .service(handle_manual_move)

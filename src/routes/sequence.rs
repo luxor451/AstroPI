@@ -65,6 +65,9 @@ pub async fn handle_start_sequence(
     let platesolving_exposure = settings_guard.platesolving_exposure;
     let cam_config = settings_guard.to_camera_config();
     let camera_model = settings_guard.camera_model.clone();
+    let gain = settings_guard.gain;
+    let offset = settings_guard.offset;
+    let binning = settings_guard.binning.max(1);
     drop(settings_guard);
 
     let custom_suffix = {
@@ -78,6 +81,9 @@ pub async fn handle_start_sequence(
         aperture: None,
         exposure_seconds: 0.0,
         save_directory: PathBuf::from("/media/mmcblk1p1/astro_captures"),
+        gain,
+        offset,
+        binning,
     };
 
     data.is_running.store(true, Ordering::Relaxed);
@@ -254,6 +260,9 @@ pub async fn handle_start_sequence(
                                 aperture: None,
                                 exposure_seconds: platesolving_exposure,
                                 save_directory: PathBuf::from("/media/mmcblk1p1/goto/captures"),
+                                gain,
+                                offset,
+                                binning,
                             };
                             if let Some(indi) = indi_ref {
                                 let _ = data_clone.phd2.stop_if_active(&data_clone.event_sender).await;
@@ -469,6 +478,9 @@ pub async fn handle_stop(data: web::Data<AppState>) -> impl Responder {
     println!("Received Stop request");
     let _ = data.event_sender.send("Received Stop request".to_string());
     data.is_running.store(false, Ordering::Relaxed);
+    if let Some(cam) = data.active_indi_camera.read().await.as_ref() {
+        let _ = cam.abort_exposure().await;
+    }
     let _ = data.phd2.stop_if_active(&data.event_sender).await;
     {
         let mut ss = data.sequence_state.lock().await;

@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
+use crate::camera::AstroCamera;
 use crate::capture_solve::MeridianFlipConfig;
+use crate::indi_camera::IndiCamera;
 use crate::phd2_client::Phd2Client;
 use astro_pi_plate_solving::CameraConfig;
 
@@ -15,6 +18,7 @@ pub struct Location {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct CameraGlobalSettings {
     pub iso: u64,
     pub platesolving_exposure: f64,
@@ -22,6 +26,15 @@ pub struct CameraGlobalSettings {
     pub focal_length_mm: f64,
     pub bitdepth: u16,
     pub camera_model: String,
+    pub backend: String,
+    pub indi_driver: String,
+    pub indi_device: String,
+    pub indi_host: String,
+    pub indi_port: u16,
+    pub gain: Option<f64>,
+    pub offset: Option<f64>,
+    pub binning: u8,
+    pub target_temp_c: Option<f64>,
 }
 
 impl Default for CameraGlobalSettings {
@@ -33,6 +46,15 @@ impl Default for CameraGlobalSettings {
             focal_length_mm: 714.0,
             bitdepth: 14,
             camera_model: String::new(),
+            backend: "auto".to_string(),
+            indi_driver: String::new(),
+            indi_device: String::new(),
+            indi_host: "localhost".to_string(),
+            indi_port: 7624,
+            gain: None,
+            offset: None,
+            binning: 1,
+            target_temp_c: None,
         }
     }
 }
@@ -151,7 +173,10 @@ impl Default for GuideSettings {
 
 pub struct AppState {
     pub indi_client: RwLock<Option<eqmod_communication::IndiClient>>,
-    pub camera: Mutex<Option<camera_control::CameraController>>,
+    pub camera: Mutex<Option<AstroCamera>>,
+    pub active_indi_camera: RwLock<Option<IndiCamera>>,
+    pub active_indi_camera_driver: Mutex<Option<String>>,
+    pub indi_fifo_path: PathBuf,
     pub event_sender: broadcast::Sender<String>,
     pub is_running: Arc<AtomicBool>,
     pub location: Mutex<Location>,

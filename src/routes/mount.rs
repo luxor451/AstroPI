@@ -103,6 +103,9 @@ pub async fn handle_goto(
         aperture: None,
         exposure_seconds: settings.platesolving_exposure,
         save_directory: PathBuf::from("/media/mmcblk1p1/goto/captures"),
+        gain: settings.gain,
+        offset: settings.offset,
+        binning: settings.binning.max(1),
     };
     let cam_config = settings.to_camera_config();
     drop(settings);
@@ -181,6 +184,9 @@ pub async fn handle_abort(data: web::Data<AppState>) -> impl Responder {
     let _ = data.event_sender.send("Received Abort request".to_string());
 
     data.is_running.store(false, Ordering::Relaxed);
+    if let Some(cam) = data.active_indi_camera.read().await.as_ref() {
+        let _ = cam.abort_exposure().await;
+    }
     let _ = data.phd2.stop_if_active(&data.event_sender).await;
 
     let client_opt = data.indi_client.read().await;
@@ -338,11 +344,16 @@ pub async fn handle_disconnect(data: web::Data<AppState>) -> impl Responder {
     }
 
     let mut camera_opt = data.camera.lock().await;
-    if let Some(_camera) = camera_opt.take() {
-        println!("Camera disconnected (dropped).");
+    if let Some(camera) = camera_opt.take() {
+        camera.disconnect().await;
+        println!("Camera disconnected.");
         let _ = data.event_sender.send("Camera disconnected.".to_string());
     } else {
         println!("Camera not connected.");
+    }
+    *data.active_indi_camera.write().await = None;
+    if let Some(drv) = data.active_indi_camera_driver.lock().await.take() {
+        let _ = crate::indi_camera::fifo_stop_driver(&data.indi_fifo_path, &drv).await;
     }
 
     HttpResponse::Ok().body("Disconnected successfully")
@@ -384,10 +395,12 @@ pub async fn handle_restart_indi(data: web::Data<AppState>) -> impl Responder {
     let _ = data
         .event_sender
         .send("Starting new INDI server...".to_string());
-    match std::process::Command::new("indiserver")
-        .args(["indi_eqmod_telescope", "indi_v4l2_ccd"])
-        .spawn()
-    {
+    let active_driver = data.active_indi_camera_driver.lock().await.clone();
+    match crate::indi_camera::spawn_indiserver(
+        &data.indi_fifo_path,
+        7624,
+        active_driver.as_deref(),
+    ) {
         Ok(child) => {
             let pid = child.id();
             *process_guard = Some(child);
