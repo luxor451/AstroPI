@@ -5,5 +5,6 @@ pub mod mount;
 pub mod polar_align;
 pub mod sequence;
 pub mod settings;
+pub mod sim;
 pub mod status;
 pub mod system;

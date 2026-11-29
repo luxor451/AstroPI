@@ -11,12 +11,17 @@
 //! * `ASTROPI_SIM=1` — turn simulation on.
 //! * `ASTROPI_STORAGE` — storage root instead of `/media/mmcblk1p1` (any mode;
 //!   defaults to `./sim_storage` in sim mode).
-//! * `ASTROPI_SIM_POINTING_ERROR=<ra_arcmin>,<dec_arcmin>` — initial mount model
-//!   error in coordinate arcminutes (default `30,-20`); a sync removes it, as on a
-//!   real mount, so closed-loop GoTo has something to correct.
+//! * `ASTROPI_SIM_POINTING_ERROR=<ra_arcmin>,<dec_arcmin>` — initial mount index
+//!   error in coordinate arcminutes (default `30,-90`); a sync removes it, as on a
+//!   real mount, so closed-loop GoTo has something to correct. The Dec part also puts
+//!   the camera 1.5° off the RA axis at home, which polar alignment needs.
+//! * `ASTROPI_SIM_POLAR_ERROR=<alt_arcmin>,<az_arcmin>` — RA-axis misalignment
+//!   (default `25,-40`; alt > 0 = axis above the pole, az > 0 = west of it). Turn the
+//!   "knobs" with `POST /sim/polar_error`, read the truth with `GET /sim/state`.
 //! * `ASTROPI_SIM_SENSOR=<w>x<h>` — simulated sensor in pixels (default `3000x2000`).
 //!   The plate scale follows the focal length and pixel size set in the app.
-//! * `ASTROPI_SIM_ROTATION=<deg>` — camera angle (default 0; +180° on the other pier side).
+//! * `ASTROPI_SIM_ROTATION=<deg>` — camera position angle as the solver reports it
+//!   (default 0; +180° on pier West).
 //! * `ASTROPI_SIM_TIME_SCALE=<f>` — exposure wall-time multiplier (default 1; 0 = instant).
 //! * `ASTROPI_SIM_HIPS=<id>` — HiPS survey (default `CDS/P/DSS2/color`).
 
@@ -104,15 +109,35 @@ pub fn set_optics(focal_mm: f64, pixel_um: f64) {
 }
 
 // ── Mount model: where the scope really points vs what the mount reports ──
+//
+// Earth-fixed equatorial frame: e = vec(RA − LST, Dec), x = meridian, y = east,
+// z = celestial pole. The INDI simulator reports (RA, Dec) in the mount's own axis
+// frame. Two errors turn that into where the camera really points:
+//  • index error (iRA, iDec): encoder offsets. A sync removes it, like a real mount.
+//    It also leaves the camera off the RA axis at home (Dec 90), which the app's
+//    polar alignment circle fit needs.
+//  • polar misalignment: the whole mount is rotated by the knobs,
+//    K = R_zenith(β)·R_eastwest(α) (the knob model of the app's polarMath.ts).
+//  true = K · vec(RA + iRA − LST, Dec + iDec), then precessed to J2000.
+// With a polar error the true pointing drifts while the mount "tracks", as it should.
 
-/// `true (J2000) = to_j2000(reported EOD) + err`, in coordinate degrees.
-struct MountModel {
-    err_ra_deg: f64,
-    err_dec_deg: f64,
+/// Simulated mount errors and site, as served by `GET /sim/state`.
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct SimState {
+    /// Mount index error in coordinate arcmin; syncs change it.
+    pub index_ra_arcmin: f64,
+    pub index_dec_arcmin: f64,
+    /// RA-axis misalignment in arcmin on the sky: alt > 0 = axis above the pole,
+    /// az > 0 = axis west of the pole (the app then says "lower" / "move east").
+    pub polar_alt_arcmin: f64,
+    pub polar_az_arcmin: f64,
+    /// Site, mirrored from the app's location (needed for LST and the az knob axis).
+    pub latitude: f64,
+    pub longitude: f64,
 }
 
-static MODEL: LazyLock<Mutex<MountModel>> = LazyLock::new(|| {
-    let (ra, dec) = std::env::var("ASTROPI_SIM_POINTING_ERROR")
+fn env_pair(name: &str, default: (f64, f64)) -> (f64, f64) {
+    std::env::var(name)
         .ok()
         .and_then(|v| {
             let mut it = v.split(',').map(|s| s.trim().parse::<f64>());
@@ -121,42 +146,137 @@ static MODEL: LazyLock<Mutex<MountModel>> = LazyLock::new(|| {
                 _ => None,
             }
         })
-        .unwrap_or((30.0, -20.0));
-    Mutex::new(MountModel { err_ra_deg: ra / 60.0, err_dec_deg: dec / 60.0 })
-});
+        .unwrap_or(default)
+}
 
-/// Record a mount sync. Sync re-labels the mount's coordinates without moving
-/// it, so the sky it sees must stay the same: fold the jump into the model error.
+fn initial_errors(site: (f64, f64)) -> SimState {
+    let (index_ra_arcmin, index_dec_arcmin) = env_pair("ASTROPI_SIM_POINTING_ERROR", (30.0, -90.0));
+    let (polar_alt_arcmin, polar_az_arcmin) = env_pair("ASTROPI_SIM_POLAR_ERROR", (25.0, -40.0));
+    SimState {
+        index_ra_arcmin,
+        index_dec_arcmin,
+        polar_alt_arcmin,
+        polar_az_arcmin,
+        latitude: site.0,
+        longitude: site.1,
+    }
+}
+
+static MODEL: LazyLock<Mutex<SimState>> = LazyLock::new(|| Mutex::new(initial_errors((0.0, 0.0))));
+
+fn model() -> SimState {
+    *MODEL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn update_model(f: impl FnOnce(&mut SimState)) -> SimState {
+    let mut m = MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut m);
+    *m
+}
+
+pub fn state() -> SimState {
+    model()
+}
+
+/// Restore the start-up errors (env defaults); keeps the site.
+pub fn reset() -> SimState {
+    update_model(|m| *m = initial_errors((m.latitude, m.longitude)))
+}
+
+pub fn set_location(latitude: f64, longitude: f64) {
+    update_model(|m| {
+        m.latitude = latitude;
+        m.longitude = longitude;
+    });
+}
+
+/// "Turn the knobs": set the polar error absolutely and/or adjust it by a delta.
+pub fn set_polar_error(alt: Option<f64>, az: Option<f64>, d_alt: Option<f64>, d_az: Option<f64>) -> SimState {
+    update_model(|m| {
+        if let Some(v) = alt {
+            m.polar_alt_arcmin = v;
+        }
+        if let Some(v) = az {
+            m.polar_az_arcmin = v;
+        }
+        m.polar_alt_arcmin += d_alt.unwrap_or(0.0);
+        m.polar_az_arcmin += d_az.unwrap_or(0.0);
+    })
+}
+
+type V3 = [f64; 3];
+
+fn v3(ra_deg: f64, dec_deg: f64) -> V3 {
+    let (r, d) = (ra_deg.to_radians(), dec_deg.to_radians());
+    [d.cos() * r.cos(), d.cos() * r.sin(), d.sin()]
+}
+
+fn to_radec(v: V3) -> (f64, f64) {
+    (v[1].atan2(v[0]).to_degrees().rem_euclid(360.0), v[2].clamp(-1.0, 1.0).asin().to_degrees())
+}
+
+/// Rodrigues: rotate `v` right-handed about unit axis `k` by `ang` radians.
+fn rotate(v: V3, k: V3, ang: f64) -> V3 {
+    let (c, s) = (ang.cos(), ang.sin());
+    let d = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+    let x = [k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0]];
+    std::array::from_fn(|i| v[i] * c + x[i] * s + k[i] * d * (1.0 - c))
+}
+
+/// Apply the polar misalignment (rigid rotation of the mount) to a mount-frame vector.
+fn apply_knobs(m: &SimState, v: V3) -> V3 {
+    let zen = v3(0.0, m.latitude);
+    let ew = [0.0, 1.0, 0.0]; // east, horizontal, ⟂ meridian
+    let alpha = (m.polar_alt_arcmin / 60.0).to_radians(); // + raises the axis
+    // + moves it west; the az knob turns about the zenith, so an on-sky offset
+    // needs β scaled by the (already tilted) axis altitude.
+    let axis_alt = (m.latitude.abs() + m.polar_alt_arcmin / 60.0).to_radians();
+    let beta = (m.polar_az_arcmin / 60.0).to_radians() / axis_alt.cos().abs().max(0.05);
+    rotate(rotate(v, ew, alpha), zen, beta)
+}
+
+/// Local sidereal time (degrees) from the system clock and east longitude.
+fn lst_deg(longitude: f64) -> f64 {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let d = unix / 86400.0 + 2440587.5 - 2451545.0;
+    let t = d / 36525.0;
+    let gmst = 280.46061837 + 360.98564736629 * d + 0.000387933 * t * t - t * t * t / 38710000.0;
+    (gmst + longitude).rem_euclid(360.0)
+}
+
+/// Mount-frame direction (Earth frame, before the knobs) for a reported position.
+fn mount_vector(m: &SimState, lst: f64, ra_h: f64, dec: f64) -> V3 {
+    v3(ra_h * 15.0 + m.index_ra_arcmin / 60.0 - lst, dec + m.index_dec_arcmin / 60.0)
+}
+
+/// Record a mount sync. A sync relabels the mount's coordinates without moving
+/// it, so re-derive the index error that keeps the physical pointing unchanged.
 pub fn note_sync(before_ra_h: f64, before_dec: f64, synced_ra_h: f64, synced_dec: f64) {
     if !enabled() {
         return;
     }
-    let (b_ra, b_dec) = eod_to_j2000(before_ra_h * 15.0, before_dec);
-    let (s_ra, s_dec) = eod_to_j2000(synced_ra_h * 15.0, synced_dec);
-    if let Ok(mut m) = MODEL.lock() {
-        m.err_ra_deg = wrap180(m.err_ra_deg + b_ra - s_ra);
-        m.err_dec_deg += b_dec - s_dec;
-        println!(
-            "[sim] sync: mount model error now RA {:+.2}′ Dec {:+.2}′",
-            m.err_ra_deg * 60.0,
-            m.err_dec_deg * 60.0
-        );
-    }
+    let m = update_model(|m| {
+        let lst = lst_deg(m.longitude);
+        let (ra_m, dec_m) = to_radec(mount_vector(m, lst, before_ra_h, before_dec));
+        m.index_dec_arcmin = (dec_m - synced_dec) * 60.0;
+        m.index_ra_arcmin = wrap180(ra_m + lst - synced_ra_h * 15.0) * 60.0;
+    });
+    println!(
+        "[sim] sync: mount index error now RA {:+.2}′ Dec {:+.2}′",
+        m.index_ra_arcmin, m.index_dec_arcmin
+    );
 }
 
+/// Where the camera really points (J2000 degrees) for the mount's reported position.
 fn true_pointing_j2000(reported_ra_h: f64, reported_dec: f64) -> (f64, f64) {
-    let (ra, dec) = eod_to_j2000(reported_ra_h * 15.0, reported_dec);
-    let m = MODEL.lock().map(|m| (m.err_ra_deg, m.err_dec_deg)).unwrap_or((0.0, 0.0));
-    let mut dec = dec + m.1;
-    let mut ra = ra + m.0;
-    if dec > 90.0 {
-        dec = 180.0 - dec;
-        ra += 180.0;
-    } else if dec < -90.0 {
-        dec = -180.0 - dec;
-        ra += 180.0;
-    }
-    (ra.rem_euclid(360.0), dec)
+    let m = model();
+    let lst = lst_deg(m.longitude);
+    let t = apply_knobs(&m, mount_vector(&m, lst, reported_ra_h, reported_dec));
+    let (ra_e, dec) = to_radec(t);
+    eod_to_j2000(ra_e + lst, dec)
 }
 
 fn wrap180(deg: f64) -> f64 {
@@ -301,7 +421,9 @@ impl SimCamera {
             "--scale".into(), format!("{scale:.5}"),
             "--width".into(), self.width.to_string(),
             "--height".into(), self.height.to_string(),
-            "--rotation".into(), format!("{rotation:.3}"),
+            // hips2fits turns the other way and starts upside down relative to
+            // the solver's position angle; this makes the solver report `rotation`.
+            "--rotation".into(), format!("{:.3}", 180.0 - rotation),
             "--exposure".into(), format!("{exposure_seconds}"),
             "--iso".into(), iso.to_string(),
             "--trail-px".into(), format!("{trail_px:.1}"),
@@ -368,6 +490,44 @@ mod tests {
             let sep = (wrap180(r2 - ra) * dec.to_radians().cos()).hypot(d2 - dec) * 3600.0;
             assert!(sep < 0.01, "round trip off by {sep}″ at ({ra}, {dec})");
         }
+    }
+
+    fn site(lat: f64, alt: f64, az: f64) -> SimState {
+        SimState { index_ra_arcmin: 0.0, index_dec_arcmin: 0.0, polar_alt_arcmin: alt,
+                   polar_az_arcmin: az, latitude: lat, longitude: 0.0 }
+    }
+
+    /// The RA axis (mount-frame pole) must land `alt` above and `az` west of the
+    /// true pole, in the horizon frame, matching the app's ALT/AZ convention.
+    #[test]
+    fn polar_error_signs_match_app_convention() {
+        for &(lat, alt, az) in &[(43.0, 25.0, -40.0), (43.0, -12.0, 30.0), (60.0, 5.0, 5.0), (20.0, 90.0, 120.0)] {
+            let m = site(lat, alt, az);
+            let axis = apply_knobs(&m, v3(0.0, 90.0)); // northern hemisphere (NCP) only
+            let zen = v3(0.0, lat);
+            let alt_deg = (axis[0] * zen[0] + axis[1] * zen[1] + axis[2] * zen[2]).asin().to_degrees();
+            let west_deg = (-axis[1]).asin().to_degrees(); // west = −y, horizontal
+            assert!(((alt_deg - lat.abs()) * 60.0 - alt).abs() < 0.2, "alt {lat} {alt}: {}", (alt_deg - lat.abs()) * 60.0);
+            assert!((west_deg * 60.0 - az).abs() < 0.2, "az {lat} {az}: {}", west_deg * 60.0);
+        }
+    }
+
+    /// A sync must not move the sky: same true pointing before and after.
+    #[test]
+    fn sync_keeps_true_pointing() {
+        let mut m = site(43.0, 25.0, -40.0);
+        m.index_ra_arcmin = 30.0;
+        m.index_dec_arcmin = -90.0;
+        let lst = 123.0;
+        let before = apply_knobs(&m, mount_vector(&m, lst, 16.69, 36.46));
+        // Sync to some other label, re-derive the index error as note_sync does.
+        let (ra_m, dec_m) = to_radec(mount_vector(&m, lst, 16.69, 36.46));
+        let (s_ra_h, s_dec) = (16.72, 36.10);
+        m.index_dec_arcmin = (dec_m - s_dec) * 60.0;
+        m.index_ra_arcmin = wrap180(ra_m + lst - s_ra_h * 15.0) * 60.0;
+        let after = apply_knobs(&m, mount_vector(&m, lst, s_ra_h, s_dec));
+        let d = (0..3).map(|i| (before[i] - after[i]).powi(2)).sum::<f64>().sqrt();
+        assert!(d.asin().to_degrees() * 3600.0 < 0.01);
     }
 
     #[test]

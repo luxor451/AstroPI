@@ -56,6 +56,7 @@ pub async fn update_location(
     loc.latitude = payload.latitude;
     loc.longitude = payload.longitude;
     loc.elevation = payload.elevation;
+    crate::sim::set_location(payload.latitude, payload.longitude);
 
     let _ = data.event_sender.send(format!(
         "Location updated: {}, {}, {}",
@@ -121,6 +122,7 @@ pub async fn update_settings(
         location.latitude = loc.latitude;
         location.longitude = loc.longitude;
         location.elevation = loc.elevation;
+        crate::sim::set_location(loc.latitude, loc.longitude);
 
         let client_opt = data.indi_client.read().await;
         if let Some(client) = client_opt.as_ref() {
