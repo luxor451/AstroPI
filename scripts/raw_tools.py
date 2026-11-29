@@ -863,10 +863,60 @@ def _extract_stars_from_raw(image_path: str, max_stars: int = 300,
     cy_arr   = cy_arr[mask]
     peak_arr = peak_arr[mask]
 
-    # Sort by brightness, return top max_stars scaled to full resolution
+    # Sort by brightness, return top max_stars scaled to full resolution.
+    # Downsampled pixel i covers full-res pixels [i·s, (i+1)·s), whose centre is
+    # (i + 0.5)·s − 0.5 in 0-based full-res pixel coordinates.
     order = np.argsort(peak_arr)[::-1][:max_stars]
-    return [(float(cx_arr[i]) * scale_x,
-             float(cy_arr[i]) * scale_y) for i in order]
+    return [((float(cx_arr[i]) + 0.5) * scale_x - 0.5,
+             (float(cy_arr[i]) + 0.5) * scale_y - 0.5) for i in order]
+
+
+def _image_size(image_path: str):
+    """(width, height) in the full-resolution pixel frame the star list uses."""
+    ext = Path(image_path).suffix.lower()
+    if ext in ('.fits', '.fit'):
+        data, _ = _read_fits(image_path)
+        return data.shape[1], data.shape[0]
+    if ext in ('.tif', '.tiff'):
+        arr = _read_tiff_array(image_path)
+        return arr.shape[1], arr.shape[0]
+    if ext in ('.jpg', '.jpeg', '.png'):
+        from PIL import Image
+        with Image.open(image_path) as img:
+            return img.size
+    import rawpy
+    with rawpy.imread(image_path) as raw:
+        h, w = raw.raw_image_visible.shape
+    return w, h
+
+
+def _wcs_pixel_to_radec(wf: dict, x0: float, y0: float):
+    """Evaluate an astrometry.net TAN(-SIP) WCS at 0-based pixel (x0, y0).
+
+    `wf` is Match.wcs_fields ({key: (value, comment)}). Implements the FITS
+    convention (1-based CRPIX) with the forward SIP polynomial, so no astropy
+    dependency is needed on the Pi.
+    """
+    def g(k, d=0.0):
+        v = wf.get(k)
+        return d if v is None else float(v[0])
+    u = (x0 + 1.0) - g('CRPIX1')
+    v = (y0 + 1.0) - g('CRPIX2')
+    du = dv = 0.0
+    for p in range(int(g('A_ORDER')) + 1):
+        for q in range(int(g('A_ORDER')) + 1 - p):
+            du += g(f'A_{p}_{q}') * u ** p * v ** q
+    for p in range(int(g('B_ORDER')) + 1):
+        for q in range(int(g('B_ORDER')) + 1 - p):
+            dv += g(f'B_{p}_{q}') * u ** p * v ** q
+    u, v = u + du, v + dv
+    xi  = math.radians(g('CD1_1') * u + g('CD1_2') * v)
+    eta = math.radians(g('CD2_1') * u + g('CD2_2') * v)
+    ra0, dec0 = math.radians(g('CRVAL1')), math.radians(g('CRVAL2'))
+    den = math.cos(dec0) - eta * math.sin(dec0)
+    ra  = ra0 + math.atan2(xi, den)
+    dec = math.atan2(math.sin(dec0) + eta * math.cos(dec0), math.hypot(xi, den))
+    return math.degrees(ra) % 360.0, math.degrees(dec)
 
 
 def _t(label: str, t0: float) -> float:
@@ -1056,10 +1106,19 @@ def cmd_solve(image_path: str, ra_hint_deg: float, dec_hint_deg: float,
         cd21 = (wf.get('CD2_1') or (0.0, None))[0] or 0.0
         cd22 = (wf.get('CD2_2') or (0.0, None))[0] or 0.0
         rotation_deg = math.degrees(math.atan2(-cd21, cd22)) if (cd21 or cd22) else 0.0
+        # Match.center_ra/dec_deg is the centre of the matched stars' bounding
+        # box, not of the frame (75″ off on a test field). Report the WCS
+        # evaluated at the image centre instead.
+        ra_c, dec_c = m.center_ra_deg, m.center_dec_deg
+        try:
+            w, h = _image_size(image_path)
+            ra_c, dec_c = _wcs_pixel_to_radec(wf, (w - 1) / 2.0, (h - 1) / 2.0)
+        except Exception as ex:
+            print(f"  [solve] WCS centre failed ({ex}); using match centre", file=sys.stderr)
         print(json.dumps({
             "success": True,
-            "ra_deg": m.center_ra_deg,
-            "dec_deg": m.center_dec_deg,
+            "ra_deg": ra_c,
+            "dec_deg": dec_c,
             "scale_arcsec_per_pixel": m.scale_arcsec_per_pixel,
             "rotation_deg": rotation_deg,
             "logodds": m.logodds,
