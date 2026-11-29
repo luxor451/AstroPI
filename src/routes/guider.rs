@@ -235,6 +235,16 @@ pub async fn guider_settings(
 
 #[post("/guider/restart_phd2")]
 pub async fn guider_restart_phd2(data: web::Data<AppState>) -> impl Responder {
+    if crate::sim::enabled() {
+        return match tokio::task::spawn_blocking(crate::sim::start_phd2).await {
+            Ok(Ok(msg)) => {
+                let _ = data.event_sender.send(msg.clone());
+                HttpResponse::Ok().body(msg)
+            }
+            Ok(Err(e)) => HttpResponse::InternalServerError().body(e),
+            Err(e) => HttpResponse::InternalServerError().body(format!("Restart task panicked: {e}")),
+        };
+    }
     let _ = data.event_sender.send("Restarting headless PHD2...".to_string());
     let res = tokio::task::spawn_blocking(|| -> Result<String, String> {
         let sys_out = std::process::Command::new("sudo")
@@ -296,6 +306,10 @@ pub async fn guider_profile_save(
     payload: web::Json<Phd2ProfileConfig>,
     data: web::Data<AppState>,
 ) -> impl Responder {
+    if crate::sim::enabled() {
+        return HttpResponse::Conflict()
+            .body("Sim mode uses PHD2's Simulator camera; the equipment profile is fixed.");
+    }
     let cfg = payload.into_inner();
 
     // 1. Stop PHD2 cleanly BEFORE writing ~/.PHDGuidingV2 so PHD2 shutdown cannot overwrite it.

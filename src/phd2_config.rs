@@ -247,6 +247,9 @@ pub fn list_v4l2_devices() -> Vec<V4l2Device> {
 }
 
 fn home_dir() -> Option<PathBuf> {
+    if crate::sim::enabled() {
+        return Some(crate::sim::phd2_home());
+    }
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

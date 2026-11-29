@@ -66,6 +66,12 @@ async fn main() -> std::io::Result<()> {
     println!("Initializing hardware...");
 
     let (tx, _rx) = broadcast::channel(100);
+    if sim::enabled() {
+        match sim::start_phd2() {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => eprintln!("[sim] {e} Continuing without guiding."),
+        }
+    }
     let phd2 = phd2_client::Phd2Client::new(tx.clone());
 
     let camera = match Camera::connect().await {
@@ -127,7 +133,7 @@ async fn main() -> std::io::Result<()> {
         .unwrap_or(8080);
     println!("Starting server at http://0.0.0.0:{port}");
 
-    HttpServer::new(move || {
+    let server = HttpServer::new(move || {
         let cors = Cors::permissive();
 
         App::new()
@@ -207,5 +213,7 @@ async fn main() -> std::io::Result<()> {
     })
     .bind(("0.0.0.0", port))?
     .run()
-    .await
+    .await;
+    sim::stop_phd2();
+    server
 }

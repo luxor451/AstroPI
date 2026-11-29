@@ -24,6 +24,9 @@
 //!   (default 0; +180° on pier West).
 //! * `ASTROPI_SIM_TIME_SCALE=<f>` — exposure wall-time multiplier (default 1; 0 = instant).
 //! * `ASTROPI_SIM_HIPS=<id>` — HiPS survey (default `CDS/P/DSS2/color`).
+//! * `ASTROPI_SIM_PHD2=<path>` — PHD2 executable (default `phd2`). Sim mode starts
+//!   it with HOME=`<storage>/phd2-home` and its Simulator camera; the backend's
+//!   PHD2 client connects to it on 127.0.0.1:4400 as usual.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -315,6 +318,87 @@ fn eod_to_j2000_at(ra_deg: f64, dec_deg: f64, t: f64) -> (f64, f64) {
     let c = -theta.sin() * dec.cos() * ra.cos() + theta.cos() * dec.sin();
     let ra0 = a.atan2(b) - zeta;
     (ra0.to_degrees().rem_euclid(360.0), c.clamp(-1.0, 1.0).asin().to_degrees())
+}
+
+// ── Guiding: real PHD2 with its built-in Simulator camera ──────────────────
+
+static PHD2: LazyLock<Mutex<Option<std::process::Child>>> = LazyLock::new(|| Mutex::new(None));
+
+/// PHD2's private HOME in sim mode, so its `.PHDGuidingV2` never touches the
+/// user's real PHD2 configuration.
+pub fn phd2_home() -> PathBuf {
+    let p = storage_root().join("phd2-home");
+    std::path::absolute(&p).unwrap_or(p)
+}
+
+/// Equipment profile: PHD2's Simulator camera guiding through "On-camera" (its
+/// simulated ST4 port), JSON-RPC server on (port 4400).
+const PHD2_SIM_PROFILE: &str = "\
+currentProfile=1
+ServerMode=1
+
+[profile/1]
+name=AstroPI Sim
+
+[profile/1/camera]
+LastMenuChoice=Simulator
+pixelsize=2.9
+
+[profile/1/scope]
+LastMenuChoice=On-camera
+
+[profile/1/frame]
+focalLength=182
+";
+
+/// (Re)start PHD2 for sim mode. The executable is `phd2` on `$PATH` unless
+/// `ASTROPI_SIM_PHD2` names another one; without a display it runs under xvfb-run.
+pub fn start_phd2() -> Result<String, String> {
+    stop_phd2();
+    let home = phd2_home();
+    std::fs::create_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    let ini = home.join(".PHDGuidingV2");
+    if !ini.exists() {
+        std::fs::write(&ini, PHD2_SIM_PROFILE).map_err(|e| format!("write {}: {e}", ini.display()))?;
+    }
+    let exe = std::env::var("ASTROPI_SIM_PHD2").unwrap_or_else(|_| "phd2".into());
+    let found = if exe.contains('/') {
+        Path::new(&exe).is_file()
+    } else {
+        std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(&exe).is_file()))
+    };
+    if !found {
+        return Err(format!(
+            "PHD2 not found ({exe}). Install it (e.g. `yay -S phd2`) or set ASTROPI_SIM_PHD2 to simulate guiding."
+        ));
+    }
+    let headless = std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none();
+    let mut cmd = if headless {
+        let mut c = std::process::Command::new("xvfb-run");
+        c.args(["--auto-servernum", "--server-args=-screen 0 1024x768x24", &exe]);
+        c
+    } else {
+        std::process::Command::new(&exe)
+    };
+    cmd.env("HOME", &home)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = cmd.spawn().map_err(|e| format!("could not start PHD2 ({exe}): {e}"))?;
+    let msg = format!(
+        "[sim] PHD2 started (PID {}, Simulator camera, config {})",
+        child.id(),
+        ini.display()
+    );
+    *PHD2.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+    Ok(msg)
+}
+
+pub fn stop_phd2() {
+    if let Some(mut child) = PHD2.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 // ── Simulated camera ────────────────────────────────────────────────────────
