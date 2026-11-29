@@ -1,8 +1,8 @@
 use core::f64;
 
+use crate::camera::AstroCamera;
 use crate::capture_solve::{capture_and_solve, CaptureSettings};
 use astro_pi_plate_solving::{CameraConfig, CoordinateEquatorial};
-use crate::camera_device::Camera;
 use eqmod_communication::{IndiClient, IndiError};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ pub async fn init_eqmod_goto(
 
 pub async fn goto_closed_loop(
     client: &IndiClient,
-    camera: Option<&Camera>,
+    camera: Option<&AstroCamera>,
     setting: CaptureSettings,
     target_pos: CoordinateEquatorial,
     close_loop: bool,

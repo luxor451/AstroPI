@@ -110,8 +110,13 @@ pub async fn update_settings(
 ) -> impl Responder {
     if let Some(ref cs) = payload.camera_settings {
         let mut settings = data.camera_settings.lock().await;
+        let prev_model = settings.camera_model.clone();
         *settings = cs.clone();
         crate::sim::set_optics(cs.focal_length_mm, cs.pixel_size_micron);
+        if settings.camera_model.is_empty() && !prev_model.is_empty() {
+            settings.camera_model = prev_model;
+        }
+        crate::camera::save_camera_config(&settings);
     }
     if let Some(cl) = payload.closed_loop {
         let mut closed = data.closed_loop.lock().await;

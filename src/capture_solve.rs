@@ -14,11 +14,12 @@ use astro_pi_plate_solving::{
     Arcdegrees, CameraConfig, CoordinateEquatorial, PlateSolvingResult, RaHoursMinutesSeconds,
 };
 
-use crate::astrometry_solver::{raw_to_jpeg_fast, solve_with_astrometry};
+use crate::astrometry_solver::{find_raw_tools, raw_to_jpeg_fast, solve_with_astrometry};
+use crate::camera::AstroCamera;
 use crate::goto_closed_loop::goto_closed_loop;
+use crate::indi_camera::{CaptureRequest, FrameType};
 use crate::phd2_client::Phd2Client;
 use crate::state::GuideSettings;
-use crate::camera_device::Camera;
 use eqmod_communication::IndiClient;
 use serde::Deserialize;
 
@@ -51,7 +52,7 @@ pub struct CaptureAndSolveResult {
     pub solve_time_secs: f64,
 }
 #[allow(dead_code)]
-/// Default capture settings for plate solving
+/// Default capture settings for plate solving / sequences
 pub struct CaptureSettings {
     /// ISO value (default: 1600)
     pub iso: u64,
@@ -61,6 +62,12 @@ pub struct CaptureSettings {
     pub exposure_seconds: f64,
     /// Directory to save captured images
     pub save_directory: PathBuf,
+    /// Optional INDI camera gain
+    pub gain: Option<f64>,
+    /// Optional INDI camera offset
+    pub offset: Option<f64>,
+    /// Binning factor (1 = 1x1, 2 = 2x2, ...)
+    pub binning: u8,
 }
 
 impl Default for CaptureSettings {
@@ -70,6 +77,9 @@ impl Default for CaptureSettings {
             aperture: None,
             exposure_seconds: 5.0,
             save_directory: crate::sim::storage("astro_captures"),
+            gain: None,
+            offset: None,
+            binning: 1,
         }
     }
 }
@@ -88,10 +98,10 @@ impl Default for CaptureSettings {
 /// # Example
 /// ```no_run
 /// use astro_pi_plate_solving::{CoordinateEquatorial, RaHoursMinutesSeconds, Arcdegrees};
-/// use dslr_communication::Camera;
+/// use dslr_communication::CameraController;
 /// use AstroPI::capture_solve::{capture_and_solve, CaptureSettings};
 ///
-/// let camera = Camera::connect().unwrap();
+/// let camera = CameraController::connect().unwrap();
 /// let initial_guess = CoordinateEquatorial::new(
 ///     RaHoursMinutesSeconds::new(14, 3, 26.0),  // M101 RA
 ///     Arcdegrees::new(54, 20, 57.0),             // M101 Dec
@@ -102,7 +112,7 @@ impl Default for CaptureSettings {
 /// println!("Actual position: RA={}, Dec={}", result.solution.optical_axis_ra, result.solution.optical_axis_dec);
 /// ```
 pub async fn capture_and_solve(
-    camera: &Camera,
+    camera: &AstroCamera,
     initial_guess: &CoordinateEquatorial,
     settings: &CaptureSettings,
     cam_config: &CameraConfig,
@@ -111,21 +121,25 @@ pub async fn capture_and_solve(
     std::fs::create_dir_all(&settings.save_directory)?;
 
     println!(
-        "Capturing image ({}s exposure, ISO {})...",
-        settings.exposure_seconds, settings.iso
+        "Capturing image ({}s exposure, ISO {}, gain={:?})...",
+        settings.exposure_seconds, settings.iso, settings.gain
     );
 
     // Capture the image
     let capture_start = Instant::now();
+    let req = CaptureRequest {
+        exposure_seconds: settings.exposure_seconds,
+        iso: settings.iso,
+        aperture: settings.aperture,
+        gain: settings.gain,
+        offset: settings.offset,
+        binning: settings.binning.max(1),
+        frame_type: FrameType::Light,
+    };
     let image_path = camera
-        .take_photo(
-            settings.iso,
-            settings.aperture,
-            settings.exposure_seconds,
-            &settings.save_directory,
-            None, // No cancellation for single plate solve capture yet (or could pass one)
-        )
-        .await?;
+        .take_photo(&req, &settings.save_directory, None)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     let capture_time = capture_start.elapsed();
 
     println!("Image captured: {}", image_path.display());
@@ -189,7 +203,7 @@ pub async fn capture_and_solve(
 #[allow(dead_code)]
 /// Capture and solve with default settings
 pub async fn capture_and_solve_quick(
-    camera: &Camera,
+    camera: &AstroCamera,
     initial_guess: &CoordinateEquatorial,
 ) -> Result<CaptureAndSolveResult, Box<dyn std::error::Error>> {
     capture_and_solve(
@@ -236,7 +250,7 @@ pub struct MeridianFlipConfig {
 }
 
 pub async fn run_sequence(
-    camera: &Camera,
+    camera: &AstroCamera,
     settings: &CaptureSettings,
     sequence: &[SequenceItem],
     target: &str,
@@ -444,6 +458,9 @@ pub async fn run_sequence(
                         aperture: None,
                         exposure_seconds: recenter_platesolve_secs,
                         save_directory: crate::sim::storage("goto/captures"),
+                        gain: settings.gain,
+                        offset: settings.offset,
+                        binning: settings.binning,
                     };
 
                     let rc_coord = CoordinateEquatorial::from_radians(
@@ -550,16 +567,25 @@ pub async fn run_sequence(
                 )
             };
 
-            // Note: Aperture is passed as None to keep current or can be wired up if needed
+            let frame_type = match item.item_type {
+                SequenceType::Light => FrameType::Light,
+                SequenceType::Dark => FrameType::Dark,
+                SequenceType::Flat => FrameType::Flat,
+                SequenceType::Bias => FrameType::Bias,
+            };
+            let req = CaptureRequest {
+                exposure_seconds: exposure,
+                iso: settings.iso,
+                aperture: settings.aperture,
+                gain: settings.gain,
+                offset: settings.offset,
+                binning: settings.binning.max(1),
+                frame_type,
+            };
             let path = camera
-                .take_photo(
-                    settings.iso,
-                    settings.aperture,
-                    exposure,
-                    &current_save_dir,
-                    Some(is_running),
-                )
-                .await?;
+                .take_photo(&req, &current_save_dir, Some(is_running))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
             // Check if cancelled during exposure
             if !is_running.load(Ordering::Relaxed) {
@@ -592,8 +618,11 @@ pub async fn run_sequence(
                 let pixel_bg = pixel_size_um;
                 let exp_bg = exposure;
                 let iso_bg = settings.iso;
+                let gain_bg = settings.gain;
+                let offset_bg = settings.offset;
                 let camera_model_bg = camera_model.to_string();
                 let custom_suffix_bg = custom_suffix.to_string();
+                let frame_type_bg = frame_type.fits_imagetyp().to_string();
                 let item_type_bg = match item.item_type {
                     SequenceType::Light => "Light",
                     SequenceType::Dark => "Dark",
@@ -605,6 +634,7 @@ pub async fn run_sequence(
                     // Rename file to include target, date, type, camera model and custom suffix
                     if let Some(ext) = path_bg.extension() {
                         let ext_str = ext.to_string_lossy();
+                        let ext_lower = ext_str.to_ascii_lowercase();
                         let model_part = if camera_model_bg.is_empty() {
                             String::new()
                         } else {
@@ -627,7 +657,7 @@ pub async fn run_sequence(
                         } else {
                             println!("Saved to {}", new_path.display());
 
-                            // Convert captured image to JPEG for live preview (fast rawpy path)
+                            // Convert captured image to JPEG for live preview
                             let seq_preview_path = PathBuf::from("imgs/sequence_latest.jpg");
                             match raw_to_jpeg_fast(&new_path, &seq_preview_path) {
                                 Ok(_) => {
@@ -641,46 +671,90 @@ pub async fn run_sequence(
                                 }
                             }
 
-                            // Auto-convert RAW → 16-bit Bayer FITS with mount metadata for Siril
-                            let fits_path = new_path.with_extension("fits");
-                            if !fits_path.exists() {
-                                let ra_str = ra_bg.map(|v| format!("{v:.6}")).unwrap_or_default();
-                                let dec_str = dec_bg.map(|v| format!("{v:.6}")).unwrap_or_default();
+                            let script_path = find_raw_tools();
+                            let script_str = script_path.to_str().unwrap_or("scripts/raw_tools.py");
+                            let ra_str = ra_bg.map(|v| format!("{v:.6}")).unwrap_or_default();
+                            let dec_str = dec_bg.map(|v| format!("{v:.6}")).unwrap_or_default();
+
+                            if ext_lower == "fits" || ext_lower == "fit" {
+                                // Native INDI FITS: preserve pixel data bit-for-bit, enrich header in-place.
+                                let gain_str = gain_bg
+                                    .map(|g| format!("{g:.1}"))
+                                    .unwrap_or_else(|| format!("{iso_bg}"));
+                                let offset_str = offset_bg
+                                    .map(|o| format!("{o:.1}"))
+                                    .unwrap_or_default();
                                 let out = std::process::Command::new("python3")
-                                    .arg("scripts/raw_tools.py")
+                                    .arg(script_str)
                                     .args([
-                                        "tiff", // command still named "tiff", now outputs FITS
+                                        "enrich_fits",
                                         new_path.to_str().unwrap_or(""),
-                                        fits_path.to_str().unwrap_or(""),
                                         &target_bg,
                                         &ra_str,
                                         &dec_str,
                                         &format!("{focal_bg:.3}"),
                                         &format!("{pixel_bg:.3}"),
                                         &format!("{exp_bg:.3}"),
-                                        &format!("{iso_bg}"),
+                                        &gain_str,
+                                        &offset_str,
+                                        &camera_model_bg,
+                                        &frame_type_bg,
                                     ])
                                     .output();
                                 match out {
                                     Ok(o) if o.status.success() => {
-                                        let stem = fits_path
+                                        let stem = new_path
                                             .file_name()
                                             .unwrap_or_default()
                                             .to_string_lossy();
                                         let _ = sender_bg.send(format!("FITS saved: {stem}"));
-                                        // Delete the RAW — only the FITS is kept.
-                                        if let Err(e) = std::fs::remove_file(&new_path) {
-                                            eprintln!(
-                                                "Failed to delete RAW {}: {e}",
-                                                new_path.display()
-                                            );
-                                        }
                                     }
                                     Ok(o) => eprintln!(
-                                        "FITS conversion failed: {}",
+                                        "FITS enrichment failed: {}",
                                         String::from_utf8_lossy(&o.stderr)
                                     ),
                                     Err(e) => eprintln!("raw_tools.py spawn error: {e}"),
+                                }
+                            } else {
+                                // Auto-convert DSLR RAW → 16-bit Bayer FITS with mount metadata for Siril
+                                let fits_path = new_path.with_extension("fits");
+                                if !fits_path.exists() {
+                                    let out = std::process::Command::new("python3")
+                                        .arg(script_str)
+                                        .args([
+                                            "tiff", // command still named "tiff", now outputs FITS
+                                            new_path.to_str().unwrap_or(""),
+                                            fits_path.to_str().unwrap_or(""),
+                                            &target_bg,
+                                            &ra_str,
+                                            &dec_str,
+                                            &format!("{focal_bg:.3}"),
+                                            &format!("{pixel_bg:.3}"),
+                                            &format!("{exp_bg:.3}"),
+                                            &format!("{iso_bg}"),
+                                        ])
+                                        .output();
+                                    match out {
+                                        Ok(o) if o.status.success() => {
+                                            let stem = fits_path
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy();
+                                            let _ = sender_bg.send(format!("FITS saved: {stem}"));
+                                            // Delete the RAW — only the FITS is kept.
+                                            if let Err(e) = std::fs::remove_file(&new_path) {
+                                                eprintln!(
+                                                    "Failed to delete RAW {}: {e}",
+                                                    new_path.display()
+                                                );
+                                            }
+                                        }
+                                        Ok(o) => eprintln!(
+                                            "FITS conversion failed: {}",
+                                            String::from_utf8_lossy(&o.stderr)
+                                        ),
+                                        Err(e) => eprintln!("raw_tools.py spawn error: {e}"),
+                                    }
                                 }
                             }
                         }

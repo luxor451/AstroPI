@@ -14,6 +14,11 @@ pub struct CommandCheck {
 #[derive(Serialize)]
 struct StatusResponse {
     camera_connected: bool,
+    camera_backend: String,
+    camera_model: String,
+    camera_temp_c: Option<f64>,
+    camera_cooler_on: Option<bool>,
+    camera_cooler_power: Option<f64>,
     eqmod_connected: bool,
     is_running: bool,
     mount_status: String,
@@ -68,11 +73,36 @@ pub async fn sse_events(data: web::Data<AppState>) -> impl Responder {
 
 #[get("/status")]
 pub async fn handle_status(data: web::Data<AppState>) -> impl Responder {
-    let camera_connected = if let Ok(guard) = data.camera.try_lock() {
-        guard.is_some()
+    let indi_cam_opt = data.active_indi_camera.read().await.clone();
+    let (camera_connected, camera_backend) = if let Ok(guard) = data.camera.try_lock() {
+        match guard.as_ref() {
+            Some(c) => (true, c.backend_name().to_string()),
+            None => (false, "none".to_string()),
+        }
     } else {
         // Camera is busy (in use), assume connected
-        true
+        let backend = if indi_cam_opt.is_some() {
+            "indi"
+        } else {
+            "gphoto2"
+        };
+        (true, backend.to_string())
+    };
+
+    let camera_model = if let Ok(s) = data.camera_settings.try_lock() {
+        s.camera_model.clone()
+    } else {
+        indi_cam_opt
+            .as_ref()
+            .map(|c| c.device_name().to_string())
+            .unwrap_or_default()
+    };
+
+    let (camera_temp_c, camera_cooler_on, camera_cooler_power) = if let Some(ref icam) = indi_cam_opt {
+        let caps = icam.capabilities().await;
+        (caps.temperature_c, caps.cooler_on, caps.cooler_power_pct)
+    } else {
+        (None, None, None)
     };
 
     let (
@@ -131,6 +161,11 @@ pub async fn handle_status(data: web::Data<AppState>) -> impl Responder {
 
     HttpResponse::Ok().json(StatusResponse {
         camera_connected,
+        camera_backend,
+        camera_model,
+        camera_temp_c,
+        camera_cooler_on,
+        camera_cooler_power,
         eqmod_connected,
         is_running,
         mount_status,

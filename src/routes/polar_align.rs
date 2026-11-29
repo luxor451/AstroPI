@@ -21,9 +21,16 @@ struct PolarSolveResponse {
 /// Returns the solved RA/Dec centre of the image.
 #[post("/polar_align/capture_solve")]
 pub async fn polar_capture_solve(data: web::Data<AppState>) -> impl Responder {
-    let (iso, exposure, cam_config) = {
+    let (iso, exposure, cam_config, gain, offset, binning) = {
         let s = data.camera_settings.lock().await;
-        (s.iso, s.platesolving_exposure, s.to_camera_config())
+        (
+            s.iso,
+            s.platesolving_exposure,
+            s.to_camera_config(),
+            s.gain,
+            s.offset,
+            s.binning.max(1),
+        )
     };
 
     let (mount_ra_h, mount_dec_deg) = {
@@ -57,6 +64,9 @@ pub async fn polar_capture_solve(data: web::Data<AppState>) -> impl Responder {
         aperture: None,
         exposure_seconds: exposure,
         save_directory: crate::sim::storage("polar_tmp"),
+        gain,
+        offset,
+        binning,
     };
 
     let _ = data.event_sender.send(format!(
