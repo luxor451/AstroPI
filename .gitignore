@@ -2,3 +2,6 @@ target
 *.csv
 imgs
 sim_storage/
+
+__pycache__/
+*.pyc
