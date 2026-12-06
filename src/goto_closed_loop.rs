@@ -8,24 +8,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::broadcast::Sender;
 
-const PORT: u16 = 7624;
 const TARGET_TOLERANCE_ARCSEC: f64 = 100.0; // Tolerance for considering the goto successful
 const MAX_ITERATIONS: usize = 5; // Max iterations for closed-loop correction
-
-pub async fn init_eqmod_goto(
-    latitude: f64,
-    longitude: f64,
-    elevation: f64,
-    sender: Sender<String>,
-) -> Result<IndiClient, IndiError> {
-    // Connect to EQMOD via INDI
-    let indi_client = IndiClient::new("localhost", PORT, crate::sim::mount_device(), Some(sender)).await?;
-    indi_client.connect().await?;
-    indi_client
-        .init_date_pos(latitude, longitude, elevation)
-        .await?;
-    Ok(indi_client)
-}
 
 pub async fn goto_closed_loop(
     client: &IndiClient,
@@ -36,6 +20,7 @@ pub async fn goto_closed_loop(
     sender: &Sender<String>,
     is_running: &Arc<AtomicBool>,
     cam_config: &CameraConfig,
+    last_solve_rotation: Option<&tokio::sync::RwLock<Option<f64>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Set target coordinates
     let _ = sender.send("Starting Goto sequence...".to_string());
@@ -116,17 +101,20 @@ pub async fn goto_closed_loop(
             continue;
         }
 
-        let solved_coordinate = CoordinateEquatorial::from_radians(
-            result_platesolve.solution.optical_axis_ra,
-            result_platesolve.solution.optical_axis_dec,
-        );
+        if let Some(slot) = last_solve_rotation {
+            crate::state::record_solve_rotation(slot, sender, result_platesolve.solution.rotation_deg).await;
+        }
 
-        let solved_ra = solved_coordinate.ra.to_hours();
-        let solved_dec = solved_coordinate.dec.to_degrees();
+        let solved_ra = result_platesolve.solution.optical_axis_ra.to_degrees().rem_euclid(360.0) / 15.0;
+        let solved_dec = result_platesolve.solution.optical_axis_dec.to_degrees();
 
-        // Great-circle separation: apply cos(dec) to the RA component so that
-        // an RA difference in hours maps to the correct on-sky angle.
-        let dra_deg = (target_ra - solved_ra) * 15.0 * target_dec.to_radians().cos();
+        // Great-circle separation: wrap RA delta into [-12h, +12h] across the 0h/24h seam
+        // and apply cos(dec) so RA difference maps to true on-sky angle.
+        let mut dra_h = (target_ra - solved_ra).rem_euclid(24.0);
+        if dra_h > 12.0 {
+            dra_h -= 24.0;
+        }
+        let dra_deg = dra_h * 15.0 * target_dec.to_radians().cos();
         let ddec_deg = target_dec - solved_dec;
         distance_arcsec = dra_deg.hypot(ddec_deg) * 3600.0;
 
@@ -139,10 +127,6 @@ pub async fn goto_closed_loop(
             crate::sim::note_sync(before_ra, before_dec, solved_ra, solved_dec);
         }
 
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await; // Wait for mount to process sync
-
-        client.goto(target_ra, target_dec, Some(is_running)).await?;
-
         let msg = format!(
             "Iteration {} result: Position error is {:.2} arcsec.",
             i + 1,
@@ -150,6 +134,17 @@ pub async fn goto_closed_loop(
         );
         println!("{}", msg);
         let _ = sender.send(msg);
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await; // Wait for mount to process sync
+
+        // Always re-slew after a sync, even when already within tolerance: the
+        // sync has fixed the pointing model, so this short slew removes the
+        // residual offset instead of leaving the scope up to TOLERANCE off.
+        client.goto(target_ra, target_dec, Some(is_running)).await?;
+
+        if distance_arcsec <= TARGET_TOLERANCE_ARCSEC {
+            break;
+        }
 
         i += 1;
     }
@@ -164,6 +159,6 @@ pub async fn goto_closed_loop(
     Ok(())
 }
 
-pub async fn init_eqmod_disconnect(client: &IndiClient) -> Result<(), IndiError> {
+pub async fn disconnect_mount(client: &IndiClient) -> Result<(), IndiError> {
     client.disconnect().await
 }

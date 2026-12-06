@@ -7,7 +7,7 @@ use crate::astrometry_solver::raw_to_jpeg_fast;
 use crate::camera::{connect_from_settings, save_camera_config};
 use crate::indi_camera::{
     discover_indi_camera_drivers, fifo_start_driver, fifo_stop_driver, list_indi_ccd_devices,
-    validate_driver_name, CameraCapabilities, CaptureRequest, FrameType, CORE_INDI_DRIVERS,
+    validate_driver_name, CameraCapabilities, CaptureRequest, FrameType, is_protected_driver,
 };
 use crate::phd2_config;
 use crate::state::AppState;
@@ -488,7 +488,7 @@ pub async fn handle_connect_camera(
         let mut drv_guard = data.active_indi_camera_driver.lock().await;
         if let Some(old_drv) = drv_guard.take() {
             if old_drv != settings_snapshot.indi_driver
-                && !CORE_INDI_DRIVERS.contains(&old_drv.as_str())
+                && !is_protected_driver(&old_drv)
             {
                 let _ = fifo_stop_driver(&data.indi_fifo_path, &old_drv).await;
             } else if old_drv == settings_snapshot.indi_driver {
@@ -549,7 +549,7 @@ pub async fn handle_disconnect_camera(data: web::Data<AppState>) -> impl Respond
     }
     *data.active_indi_camera.write().await = None;
     if let Some(drv) = data.active_indi_camera_driver.lock().await.take() {
-        if !CORE_INDI_DRIVERS.contains(&drv.as_str()) {
+        if !is_protected_driver(&drv) {
             let _ = fifo_stop_driver(&data.indi_fifo_path, &drv).await;
         }
     }
@@ -631,14 +631,14 @@ pub async fn handle_start_camera_driver(
     {
         let mut drv_guard = data.active_indi_camera_driver.lock().await;
         if let Some(prev) = drv_guard.take() {
-            if prev != driver && !CORE_INDI_DRIVERS.contains(&prev.as_str()) {
+            if prev != driver && !is_protected_driver(&prev) {
                 let _ = fifo_stop_driver(&data.indi_fifo_path, &prev).await;
             }
         }
         if let Err(e) = fifo_start_driver(&data.indi_fifo_path, &driver).await {
             return HttpResponse::InternalServerError().body(e);
         }
-        if !CORE_INDI_DRIVERS.contains(&driver.as_str()) {
+        if !is_protected_driver(&driver) {
             *drv_guard = Some(driver.clone());
         }
     }

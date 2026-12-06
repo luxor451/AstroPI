@@ -8,7 +8,10 @@
 //! * `POST /sim/polar_error`  — "turn the knobs": `{alt_arcmin?, az_arcmin?}` sets,
 //!   `{d_alt_arcmin?, d_az_arcmin?}` adjusts. alt > 0 = RA axis above the pole,
 //!   az > 0 = west of it, so the app's "lower" / "move east" means a negative delta.
-//! * `POST /sim/reset`        — restore the start-up errors.
+//! * `POST /sim/rotation`     — turn the camera about its optical axis: `{deg?}` sets,
+//!   `{d_deg?}` adjusts (degrees, kept in [0, 360)). The solver then reports this as
+//!   `rotation_deg` (position angle of image-up east of north; +180° on pier West).
+//! * `POST /sim/reset`        — restore the start-up errors and rotation.
 
 use actix_web::{get, post, web, HttpResponse, Responder};
 use serde::Deserialize;
@@ -22,6 +25,12 @@ pub struct PolarErrorPayload {
     pub az_arcmin: Option<f64>,
     pub d_alt_arcmin: Option<f64>,
     pub d_az_arcmin: Option<f64>,
+}
+
+#[derive(Deserialize)]
+pub struct RotationPayload {
+    pub deg: Option<f64>,
+    pub d_deg: Option<f64>,
 }
 
 fn disabled() -> HttpResponse {
@@ -56,6 +65,7 @@ pub async fn sim_home(data: web::Data<AppState>) -> impl Responder {
         return HttpResponse::InternalServerError().body("Simulated mount not connected");
     };
     let _ = data.phd2.stop_if_active(&data.event_sender).await;
+    let _ = client.clear_alignment().await;
     // Dec 90 with the Dec axis horizontal (HA ±6 h): counterweight down, scope at the pole.
     let ra_h = (sim::lst_hours() + 6.0).rem_euclid(24.0);
     if let Err(e) = client.goto(ra_h, 90.0, None).await {
@@ -85,10 +95,26 @@ pub async fn sim_polar_error(payload: web::Json<PolarErrorPayload>, data: web::D
     HttpResponse::Ok().json(s)
 }
 
-#[post("/sim/reset")]
-pub async fn sim_reset() -> impl Responder {
+#[post("/sim/rotation")]
+pub async fn sim_rotation(payload: web::Json<RotationPayload>, data: web::Data<AppState>) -> impl Responder {
     if !sim::enabled() {
         return disabled();
     }
+    let s = sim::set_rotation(payload.deg, payload.d_deg);
+    let msg = format!("[sim] camera rotation now {:.1}°", s.rotation_deg);
+    println!("{msg}");
+    let _ = data.event_sender.send(msg);
+    HttpResponse::Ok().json(s)
+}
+
+#[post("/sim/reset")]
+pub async fn sim_reset(data: web::Data<AppState>) -> impl Responder {
+    if !sim::enabled() {
+        return disabled();
+    }
+    if let Some(client) = data.indi_client.read().await.as_ref() {
+        let _ = client.clear_alignment().await;
+    }
+    *data.last_solve_rotation_deg.write().await = None;
     HttpResponse::Ok().json(sim::reset())
 }

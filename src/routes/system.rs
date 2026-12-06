@@ -22,15 +22,15 @@ pub async fn update_time(
     let client_opt = data.indi_client.read().await;
     if let Some(client) = client_opt.as_ref() {
         if let Err(e) = client.set_time(&payload.utc_datetime).await {
-            eprintln!("Failed to update time on EQMod: {}", e);
+            eprintln!("Failed to update time on the mount: {}", e);
             let _ = data
                 .event_sender
-                .send(format!("Failed to update time on EQMod: {}", e));
+                .send(format!("Failed to update time on the mount: {}", e));
             return HttpResponse::InternalServerError()
-                .body(format!("Failed to update time on EQMod: {}", e));
+                .body(format!("Failed to update time on the mount: {}", e));
         } else {
-            println!("Time updated on EQMod.");
-            let _ = data.event_sender.send("Time updated on EQMod.".to_string());
+            println!("Time updated on the mount.");
+            let _ = data.event_sender.send("Time updated on the mount.".to_string());
         }
     }
 

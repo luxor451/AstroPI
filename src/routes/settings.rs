@@ -43,11 +43,27 @@ pub async fn get_location(data: web::Data<AppState>) -> impl Responder {
     })
 }
 
+fn validate_location(lat: f64, lon: f64, elev: f64) -> Result<(), &'static str> {
+    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        return Err("Latitude must be between -90 and +90 degrees");
+    }
+    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+        return Err("Longitude must be between -180 and +180 degrees");
+    }
+    if !elev.is_finite() || !(-500.0..=9000.0).contains(&elev) {
+        return Err("Elevation must be between -500 and 9000 meters");
+    }
+    Ok(())
+}
+
 #[post("/location")]
 pub async fn update_location(
     payload: web::Json<LocationPayload>,
     data: web::Data<AppState>,
 ) -> impl Responder {
+    if let Err(msg) = validate_location(payload.latitude, payload.longitude, payload.elevation) {
+        return HttpResponse::BadRequest().body(msg);
+    }
     println!(
         "Received location update: lat={}, lon={}, elev={}",
         payload.latitude, payload.longitude, payload.elevation
@@ -69,15 +85,15 @@ pub async fn update_location(
             .set_location(payload.latitude, payload.longitude, payload.elevation)
             .await
         {
-            eprintln!("Failed to update location on EQMod: {}", e);
+            eprintln!("Failed to update location on the mount: {}", e);
             let _ = data
                 .event_sender
-                .send(format!("Failed to update location on EQMod: {}", e));
+                .send(format!("Failed to update location on the mount: {}", e));
         } else {
-            println!("Location updated on EQMod.");
+            println!("Location updated on the mount.");
             let _ = data
                 .event_sender
-                .send("Location updated on EQMod.".to_string());
+                .send("Location updated on the mount.".to_string());
         }
     }
 
@@ -108,6 +124,11 @@ pub async fn update_settings(
     payload: web::Json<SettingsUpdate>,
     data: web::Data<AppState>,
 ) -> impl Responder {
+    if let Some(ref loc) = payload.observer_location {
+        if let Err(msg) = validate_location(loc.latitude, loc.longitude, loc.elevation) {
+            return HttpResponse::BadRequest().body(msg);
+        }
+    }
     if let Some(ref cs) = payload.camera_settings {
         let mut settings = data.camera_settings.lock().await;
         let prev_model = settings.camera_model.clone();
@@ -135,7 +156,7 @@ pub async fn update_settings(
                 .set_location(loc.latitude, loc.longitude, loc.elevation)
                 .await
             {
-                eprintln!("Failed to update location on EQMod: {}", e);
+                eprintln!("Failed to update location on the mount: {}", e);
             }
         }
     }

@@ -50,6 +50,15 @@ pub struct Phd2Status {
     pub frame_count: u64,
     pub star_x: Option<f64>,
     pub star_y: Option<f64>,
+    /// Live calibration progress (PHD2 `Calibrating` events), `None` when not calibrating.
+    pub calibration: Option<CalibrationProgress>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CalibrationProgress {
+    pub direction: String,
+    pub step: u32,
+    pub dist_px: f64,
 }
 
 impl Default for Phd2Status {
@@ -73,6 +82,7 @@ impl Default for Phd2Status {
             frame_count: 0,
             star_x: None,
             star_y: None,
+            calibration: None,
         }
     }
 }
@@ -183,6 +193,21 @@ impl Phd2Client {
     }
 
     pub async fn set_connected(&self, connected: bool) -> Result<(), String> {
+        if connected {
+            // The INDI V4L2 driver does not restore its capture mode on connect and
+            // cannot open long /dev/v4l/by-id paths: fix both before PHD2 connects.
+            match crate::phd2_config::prepare_guide_camera().await {
+                Ok(Some(msg)) => println!("{msg}"),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("Guide camera setup failed: {e}");
+                    let _ = self
+                        .inner
+                        .event_sender
+                        .send(format!("Guide camera setup failed: {e}"));
+                }
+            }
+        }
         self.call("set_connected", json!([connected])).await?;
         let mut st = self.inner.status.write().await;
         st.equipment_connected = connected;
@@ -505,6 +530,7 @@ impl Phd2Client {
             "StartGuiding" => {
                 let mut st = self.inner.status.write().await;
                 st.app_state = "Guiding".to_string();
+                st.calibration = None;
                 st.history.clear();
                 st.rms_ra_arcsec = 0.0;
                 st.rms_dec_arcsec = 0.0;
@@ -515,6 +541,7 @@ impl Phd2Client {
                 let mut st = self.inner.status.write().await;
                 st.app_state = "Stopped".to_string();
                 st.settling = false;
+                st.calibration = None;
             }
             "LoopingExposures" => {
                 let mut st = self.inner.status.write().await;
@@ -549,12 +576,28 @@ impl Phd2Client {
             "Resumed" => {
                 self.inner.status.write().await.app_state = "Guiding".to_string();
             }
-            "StartCalibration" | "Calibrating" => {
-                self.inner.status.write().await.app_state = "Calibrating".to_string();
+            "StartCalibration" => {
+                let mut st = self.inner.status.write().await;
+                st.app_state = "Calibrating".to_string();
+                st.calibration = None;
+            }
+            "Calibrating" => {
+                let mut st = self.inner.status.write().await;
+                st.app_state = "Calibrating".to_string();
+                st.calibration = Some(CalibrationProgress {
+                    direction: val
+                        .get("dir")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    step: val.get("step").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    dist_px: val.get("dist").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                });
             }
             "CalibrationComplete" => {
                 let mut st = self.inner.status.write().await;
                 st.calibrated = true;
+                st.calibration = None;
                 st.last_error = None;
             }
             "CalibrationFailed" => {
@@ -566,6 +609,7 @@ impl Phd2Client {
                 {
                     let mut st = self.inner.status.write().await;
                     st.calibrated = false;
+                    st.calibration = None;
                     st.last_error = Some(reason.clone());
                 }
                 let _ = self

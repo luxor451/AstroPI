@@ -81,6 +81,12 @@ pub async fn polar_capture_solve(data: web::Data<AppState>) -> impl Responder {
         Ok(result) => {
             std::fs::remove_file(&result.image_path).ok();
             if result.solution.coeffs_x.is_some() {
+                crate::state::record_solve_rotation(
+                    &data.last_solve_rotation_deg,
+                    &data.event_sender,
+                    result.solution.rotation_deg,
+                )
+                .await;
                 let ra = result.solution.solution_ra_deg;
                 let dec = result.solution.solution_dec_deg;
                 let _ = data
@@ -135,31 +141,18 @@ pub async fn polar_rotate_ra(
         let guard = data.indi_client.read().await;
         match guard.as_ref() {
             Some(c) => c.clone(),
-            None => return HttpResponse::InternalServerError().body("EQMod not connected"),
+            None => return HttpResponse::InternalServerError().body("Mount not connected"),
         }
     };
 
-    let ra_h = {
-        let parts: Vec<&str> = payload.ra.trim().split(':').collect();
-        if parts.len() != 3 {
-            return HttpResponse::BadRequest().body("Invalid RA format. Expected HH:MM:SS");
-        }
-        let h: f64 = parts[0].parse().unwrap_or(0.0);
-        let m: f64 = parts[1].parse().unwrap_or(0.0);
-        let s: f64 = parts[2].parse().unwrap_or(0.0);
-        h + m / 60.0 + s / 3600.0
+    let ra_h = match crate::routes::mount::parse_hms(&payload.ra) {
+        Some(v) => v,
+        None => return HttpResponse::BadRequest().body("Invalid RA format. Expected HH:MM:SS"),
     };
 
-    let dec_deg = {
-        let parts: Vec<&str> = payload.dec.trim().split(':').collect();
-        if parts.len() != 3 {
-            return HttpResponse::BadRequest().body("Invalid Dec format. Expected DD:MM:SS");
-        }
-        let d: f64 = parts[0].parse().unwrap_or(0.0);
-        let m: f64 = parts[1].parse().unwrap_or(0.0);
-        let s: f64 = parts[2].parse().unwrap_or(0.0);
-        let sign = if d.is_sign_negative() { -1.0 } else { 1.0 }; // catches "-0:30:00"
-        sign * (d.abs() + m / 60.0 + s / 3600.0)
+    let dec_deg = match crate::routes::mount::parse_dms(&payload.dec) {
+        Some(v) => v,
+        None => return HttpResponse::BadRequest().body("Invalid Dec format. Expected DD:MM:SS"),
     };
 
     data.is_running.store(true, Ordering::Relaxed);

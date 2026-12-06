@@ -1,6 +1,6 @@
 use actix_web::{get, post, web, HttpResponse, Responder};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
@@ -39,6 +39,29 @@ fn run_raw_tool(args: &[&str]) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
+}
+
+/// Sanitize a client-supplied relative gallery path.
+/// Rejects `..` (`ParentDir`), Windows prefixes, and backslash traversal;
+/// strips leading `/` / `.` components so `Path::join` can never escape the root.
+fn sanitize_rel_path(raw: &str) -> Option<String> {
+    if raw.contains('\\') {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(os) => {
+                let s = os.to_string_lossy();
+                if !s.is_empty() {
+                    parts.push(s.into_owned());
+                }
+            }
+            Component::CurDir | Component::RootDir => {}
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// Ensure parent directories exist.
@@ -219,7 +242,12 @@ pub async fn gallery_files() -> impl Responder {
 #[get("/gallery/thumbnail")]
 pub async fn gallery_thumbnail(query: web::Query<PathQuery>) -> impl Responder {
     // Sanitise path: must stay within CAPTURES_ROOT
-    let rel = query.path.trim_start_matches('/').replace("..", "");
+    let Some(rel) = sanitize_rel_path(&query.path) else {
+        return HttpResponse::NotFound().body("File not found");
+    };
+    if rel.is_empty() {
+        return HttpResponse::NotFound().body("File not found");
+    }
     let abs = CAPTURES_ROOT.clone().join(&rel);
 
     if !abs.exists() {
@@ -268,7 +296,12 @@ pub async fn gallery_thumbnail(query: web::Query<PathQuery>) -> impl Responder {
 /// GET /gallery/preview?path=…&lo=0.1&hi=99.9 — full-res stretched JPEG
 #[get("/gallery/preview")]
 pub async fn gallery_preview(query: web::Query<PreviewQuery>) -> impl Responder {
-    let rel = query.path.trim_start_matches('/').replace("..", "");
+    let Some(rel) = sanitize_rel_path(&query.path) else {
+        return HttpResponse::NotFound().body("File not found");
+    };
+    if rel.is_empty() {
+        return HttpResponse::NotFound().body("File not found");
+    }
     let abs = CAPTURES_ROOT.clone().join(&rel);
 
     // Also allow fetching from FITS_DIR
@@ -311,7 +344,12 @@ pub async fn gallery_preview(query: web::Query<PreviewQuery>) -> impl Responder 
 /// POST /gallery/convert_fits  body: {"path":"lights/M1_0001.cr3"}
 #[post("/gallery/convert_fits")]
 pub async fn gallery_convert_fits(body: web::Json<ConvertPayload>) -> impl Responder {
-    let rel = body.path.trim_start_matches('/').replace("..", "");
+    let Some(rel) = sanitize_rel_path(&body.path) else {
+        return HttpResponse::NotFound().body("Source file not found");
+    };
+    if rel.is_empty() {
+        return HttpResponse::NotFound().body("Source file not found");
+    }
     let abs = CAPTURES_ROOT.clone().join(&rel);
 
     if !abs.exists() {
@@ -365,7 +403,12 @@ fn resolve_fits_path(rel: &str) -> Option<PathBuf> {
 /// GET /gallery/fits_header?path=… — returns FITS header as JSON
 #[get("/gallery/fits_header")]
 pub async fn gallery_fits_header(query: web::Query<PathQuery>) -> impl Responder {
-    let rel = query.path.trim_start_matches('/').replace("..", "");
+    let Some(rel) = sanitize_rel_path(&query.path) else {
+        return HttpResponse::NotFound().body("FITS file not found");
+    };
+    if rel.is_empty() {
+        return HttpResponse::NotFound().body("FITS file not found");
+    }
     let abs = match resolve_fits_path(&rel) {
         Some(p) => p,
         None => return HttpResponse::NotFound().body("FITS file not found"),
@@ -382,7 +425,12 @@ pub async fn gallery_fits_header(query: web::Query<PathQuery>) -> impl Responder
 /// GET /gallery/download?path=… — stream a file (FITS or original RAW)
 #[get("/gallery/download")]
 pub async fn gallery_download(query: web::Query<PathQuery>) -> impl Responder {
-    let rel = query.path.trim_start_matches('/').replace("..", "");
+    let Some(rel) = sanitize_rel_path(&query.path) else {
+        return HttpResponse::NotFound().body("File not found");
+    };
+    if rel.is_empty() {
+        return HttpResponse::NotFound().body("File not found");
+    }
     let abs = if rel.ends_with(".fits") || rel.ends_with(".fit") {
         match resolve_fits_path(&rel) {
             Some(p) => p,
@@ -429,7 +477,9 @@ pub struct DeletePayload {
 /// POST /gallery/delete_folder  body: {"path":"lights"}
 #[post("/gallery/delete_folder")]
 pub async fn gallery_delete_folder(body: web::Json<DeletePayload>) -> impl Responder {
-    let rel = body.path.trim_start_matches('/').replace("..", "");
+    let Some(rel) = sanitize_rel_path(&body.path) else {
+        return HttpResponse::BadRequest().body("Invalid folder path");
+    };
     if rel.is_empty() {
         return HttpResponse::BadRequest().body("Cannot delete root captures directory");
     }
@@ -449,7 +499,12 @@ pub async fn gallery_delete_folder(body: web::Json<DeletePayload>) -> impl Respo
 /// POST /gallery/delete  body: {"path":"lights/M31_0001.tif"}
 #[post("/gallery/delete")]
 pub async fn gallery_delete(body: web::Json<DeletePayload>) -> impl Responder {
-    let rel = body.path.trim_start_matches('/').replace("..", "");
+    let Some(rel) = sanitize_rel_path(&body.path) else {
+        return HttpResponse::NotFound().body("File not found");
+    };
+    if rel.is_empty() {
+        return HttpResponse::NotFound().body("File not found");
+    }
     let abs = CAPTURES_ROOT.clone().join(&rel);
 
     if !abs.exists() {
@@ -483,6 +538,8 @@ pub struct PlateSolveResponse {
     pub dec_deg: Option<f64>,
     pub scale_arcsec_per_pixel: Option<f64>,
     pub rotation_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_scale_factor: Option<f64>,
     pub message: String,
 }
 
@@ -506,16 +563,27 @@ pub async fn gallery_platesolve(
     body: web::Json<PlateSolvePayload>,
     data: web::Data<AppState>,
 ) -> impl Responder {
-    let rel = body.path.trim_start_matches('/').replace("..", "");
-    let abs = CAPTURES_ROOT.clone().join(&rel);
-
-    if !abs.exists() {
+    let Some(rel) = sanitize_rel_path(&body.path) else {
         return HttpResponse::Ok().json(PlateSolveResponse {
             success: false,
             ra_deg: None,
             dec_deg: None,
             scale_arcsec_per_pixel: None,
             rotation_deg: None,
+            preview_scale_factor: None,
+            message: "File not found".into(),
+        });
+    };
+    let abs = CAPTURES_ROOT.clone().join(&rel);
+
+    if rel.is_empty() || !abs.exists() {
+        return HttpResponse::Ok().json(PlateSolveResponse {
+            success: false,
+            ra_deg: None,
+            dec_deg: None,
+            scale_arcsec_per_pixel: None,
+            rotation_deg: None,
+            preview_scale_factor: None,
             message: "File not found".into(),
         });
     }
@@ -583,6 +651,7 @@ pub async fn gallery_platesolve(
             dec_deg: None,
             scale_arcsec_per_pixel: None,
             rotation_deg: None,
+            preview_scale_factor: None,
             message: msg,
         })
     };
@@ -597,6 +666,14 @@ pub async fn gallery_platesolve(
                     let scale = v["scale_arcsec_per_pixel"].as_f64();
                     let rotation = v["rotation_deg"].as_f64();
                     let message = if success {
+                        if let Some(rot) = rotation {
+                            crate::state::record_solve_rotation(
+                                &data.last_solve_rotation_deg,
+                                &data.event_sender,
+                                rot,
+                            )
+                            .await;
+                        }
                         let m = format!(
                             "Solved: RA {:.4}°  Dec {:.4}°  {:.3}\"/px  rot {:.1}°",
                             ra_deg.unwrap_or(0.0),
@@ -618,6 +695,7 @@ pub async fn gallery_platesolve(
                         dec_deg,
                         scale_arcsec_per_pixel: scale,
                         rotation_deg: rotation,
+                        preview_scale_factor: None,
                         message,
                     })
                 }
@@ -651,6 +729,7 @@ pub async fn gallery_platesolve_snap(data: web::Data<AppState>) -> impl Responde
                 dec_deg: None,
                 scale_arcsec_per_pixel: None,
                 rotation_deg: None,
+                preview_scale_factor: None,
                 message: "No snap available — take a preview first.".into(),
             });
         }
@@ -663,6 +742,7 @@ pub async fn gallery_platesolve_snap(data: web::Data<AppState>) -> impl Responde
             dec_deg: None,
             scale_arcsec_per_pixel: None,
             rotation_deg: None,
+            preview_scale_factor: None,
             message: "Snap RAW file no longer exists — take a new preview.".into(),
         });
     }
@@ -709,6 +789,7 @@ pub async fn gallery_platesolve_snap(data: web::Data<AppState>) -> impl Responde
             dec_deg: None,
             scale_arcsec_per_pixel: None,
             rotation_deg: None,
+            preview_scale_factor: None,
             message: msg,
         })
     };
@@ -716,6 +797,16 @@ pub async fn gallery_platesolve_snap(data: web::Data<AppState>) -> impl Responde
     match solve_out {
         Ok(Ok(solution)) => {
             if solution.coeffs_x.is_some() {
+                crate::state::record_solve_rotation(
+                    &data.last_solve_rotation_deg,
+                    &data.event_sender,
+                    solution.rotation_deg,
+                )
+                .await;
+                let preview_scale_factor = std::fs::read_to_string("imgs/snap_latest.jpg.scale_factor")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0);
                 let ra_deg = solution.solution_ra_deg;
                 let dec_deg = solution.solution_dec_deg;
                 let m = format!(
@@ -731,6 +822,7 @@ pub async fn gallery_platesolve_snap(data: web::Data<AppState>) -> impl Responde
                     dec_deg: Some(dec_deg),
                     scale_arcsec_per_pixel: Some(solution.scale_arcsec_per_pixel),
                     rotation_deg: Some(solution.rotation_deg),
+                    preview_scale_factor,
                     message: m,
                 })
             } else {
@@ -739,5 +831,42 @@ pub async fn gallery_platesolve_snap(data: web::Data<AppState>) -> impl Responde
         }
         Ok(Err(e)) => fail(e.to_string()),
         Err(e) => fail(format!("Task error: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_tiffhdr_meta, sanitize_rel_path};
+
+    #[test]
+    fn sanitize_rel_path_blocks_traversal_and_absolute_escapes() {
+        assert_eq!(sanitize_rel_path("../../etc/passwd"), None);
+        assert_eq!(sanitize_rel_path("../secret"), None);
+        assert_eq!(sanitize_rel_path("a/../b"), None);
+        assert_eq!(sanitize_rel_path("a\\b"), None);
+        assert_eq!(sanitize_rel_path("/etc/passwd"), Some("etc/passwd".to_string()));
+        assert_eq!(sanitize_rel_path("/lights/M42.fits"), Some("lights/M42.fits".to_string()));
+        assert_eq!(sanitize_rel_path("lights/M42.fits"), Some("lights/M42.fits".to_string()));
+        assert_eq!(sanitize_rel_path(""), Some("".to_string()));
+        assert_eq!(sanitize_rel_path("."), Some("".to_string()));
+    }
+
+    #[test]
+    fn parse_tiffhdr_meta_handles_valid_partial_and_malformed_json() {
+        let (ra, dec, px, fo) = parse_tiffhdr_meta(
+            r#"{"RA": " 83.82 ", "DEC": "-5.39", "XPIXSZ": "6.0", "FOCAL": "714"}"#,
+        );
+        assert_eq!(ra, Some(83.82));
+        assert_eq!(dec, Some(-5.39));
+        assert_eq!(px, Some(6.0));
+        assert_eq!(fo, Some(714.0));
+
+        let (ra2, dec2, px2, fo2) = parse_tiffhdr_meta(r#"{"RA": "120.5", "FOCAL": "bad"}"#);
+        assert_eq!(ra2, Some(120.5));
+        assert_eq!(dec2, None);
+        assert_eq!(px2, None);
+        assert_eq!(fo2, None);
+
+        assert_eq!(parse_tiffhdr_meta("not json"), (None, None, None, None));
     }
 }

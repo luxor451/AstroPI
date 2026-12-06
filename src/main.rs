@@ -3,6 +3,7 @@ mod camera;
 mod capture_solve;
 mod goto_closed_loop;
 mod indi_camera;
+mod mount_config;
 mod phd2_client;
 mod phd2_config;
 mod routes;
@@ -16,8 +17,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
 use camera::{connect_from_settings, load_camera_config, save_camera_config};
-use goto_closed_loop::init_eqmod_goto;
-use indi_camera::{default_indi_fifo_path, spawn_indiserver, CORE_INDI_DRIVERS};
+use indi_camera::{default_indi_fifo_path, is_protected_driver, spawn_indiserver};
 use state::{
     AppState, BackendSequenceState, GuideSettings, Location, SequenceOptions,
 };
@@ -41,12 +41,13 @@ use routes::guider::{
 };
 use routes::mount::{
     handle_abort, handle_disconnect, handle_goto, handle_manual_move, handle_meridian_flip,
-    handle_park, handle_restart_indi, handle_unpark,
+    handle_park, handle_restart_indi, handle_unpark, get_mount_config, list_mount_drivers,
+    list_mount_devices, handle_mount_connect, handle_mount_disconnect,
 };
 use routes::polar_align::{polar_capture_solve, polar_rotate_ra};
 use routes::sequence::{handle_pause, handle_start_sequence, handle_stop};
 use routes::settings::{get_location, get_settings, update_location, update_settings};
-use routes::sim::{sim_home, sim_page, sim_polar_error, sim_reset, sim_state};
+use routes::sim::{sim_home, sim_page, sim_polar_error, sim_reset, sim_rotation, sim_state};
 use routes::status::{handle_status, ping, receive_command, sse_events};
 use routes::system::{handle_reboot, handle_shutdown, update_time};
 
@@ -75,12 +76,16 @@ async fn main() -> std::io::Result<()> {
         None
     };
 
-    println!("Starting INDI server...");
-    let indi_process = spawn_indiserver(&indi_fifo_path, 7624, initial_indi_driver.as_deref())
+    let mut mount_settings = mount_config::load_mount_config();
+    mount_config::set_active_mount_driver(&mount_settings.indi_driver);
+
+    println!("Starting INDI server (mount driver: {})...", mount_settings.indi_driver);
+    let mut extra_drivers = vec![mount_settings.indi_driver.as_str()];
+    extra_drivers.extend(initial_indi_driver.as_deref());
+    let indi_process = spawn_indiserver(&indi_fifo_path, 7624, &extra_drivers)
         .expect("Failed to start INDI server");
 
-    let mut active_indi_driver =
-        initial_indi_driver.filter(|d| !CORE_INDI_DRIVERS.contains(&d.as_str()));
+    let mut active_indi_driver = initial_indi_driver.filter(|d| !is_protected_driver(d));
 
     tokio::time::sleep(std::time::Duration::from_secs(if active_indi_driver.is_some() {
         2
@@ -92,13 +97,24 @@ async fn main() -> std::io::Result<()> {
     println!("Initializing hardware...");
 
     let (tx, _rx) = broadcast::channel(100);
-    if sim::enabled() {
-        match sim::start_phd2() {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => eprintln!("[sim] {e} Continuing without guiding."),
-        }
-    }
     let phd2 = phd2_client::Phd2Client::new(tx.clone());
+
+    // Point INDI's V4L2 driver at the selected guide camera in the background
+    // (indiserver may still be loading its drivers).
+    tokio::spawn(async {
+        for attempt in 1..=6 {
+            tokio::time::sleep(std::time::Duration::from_secs(if attempt == 1 { 2 } else { 5 }))
+                .await;
+            match phd2_config::prepare_guide_camera().await {
+                Ok(Some(msg)) => {
+                    println!("{msg}");
+                    return;
+                }
+                Ok(None) => return,
+                Err(e) => eprintln!("Guide camera setup (attempt {attempt}/6) failed: {e}"),
+            }
+        }
+    });
 
     let guide_cam_name =
         tokio::task::spawn_blocking(|| phd2_config::read_phd2_profile().indi_camera)
@@ -138,23 +154,23 @@ async fn main() -> std::io::Result<()> {
     };
     let active_indi_camera = camera.as_ref().and_then(|c| c.as_indi().cloned());
 
-    let indi_client = match init_eqmod_goto(0.0, 0.0, 0.0, tx.clone()).await {
+    let indi_client = match mount_config::connect_mount(&mut mount_settings, (0.0, 0.0, 0.0), tx.clone()).await {
         Ok(c) => {
-            println!("EQMod connected successfully.");
-            let _ = tx.send("EQMod connected successfully.".to_string());
+            let msg = format!("Mount connected ({}).", c.device_name());
+            println!("{msg}");
+            let _ = tx.send(msg);
+            mount_config::save_mount_config(&mount_settings);
             Some(c)
         }
         Err(e) => {
-            eprintln!(
-                "Failed to connect to EQMod: {}. Continuing without EQMod.",
-                e
-            );
+            eprintln!("Failed to connect to the mount: {e}. Continuing without a mount.");
             None
         }
     };
 
     let state = web::Data::new(AppState {
         indi_client: RwLock::new(indi_client),
+        mount_settings: RwLock::new(mount_settings),
         camera: Mutex::new(camera),
         active_indi_camera: RwLock::new(active_indi_camera),
         active_indi_camera_driver: Mutex::new(active_indi_driver),
@@ -168,13 +184,14 @@ async fn main() -> std::io::Result<()> {
         }),
         indi_server_process: Mutex::new(Some(indi_process)),
         camera_settings: Mutex::new(saved_cam_settings),
-        closed_loop: Mutex::new(false),
+        closed_loop: Mutex::new(true),
         sequence_options: Mutex::new(SequenceOptions::default()),
         sequence_state: Mutex::new(BackendSequenceState::default()),
         should_pause: Arc::new(AtomicBool::new(false)),
         active_flip_config: Mutex::new(None),
         phd2,
         guide_settings: Mutex::new(GuideSettings::default()),
+        last_solve_rotation_deg: RwLock::new(None),
     });
 
     std::fs::create_dir_all("imgs/livefeed").expect("Failed to create imgs/ directory");
@@ -213,6 +230,11 @@ async fn main() -> std::io::Result<()> {
             .service(handle_meridian_flip)
             .service(handle_disconnect)
             .service(handle_restart_indi)
+            .service(get_mount_config)
+            .service(list_mount_drivers)
+            .service(list_mount_devices)
+            .service(handle_mount_connect)
+            .service(handle_mount_disconnect)
             // Sequence
             .service(handle_start_sequence)
             .service(handle_stop)
@@ -268,6 +290,7 @@ async fn main() -> std::io::Result<()> {
             .service(sim_state)
             .service(sim_home)
             .service(sim_polar_error)
+            .service(sim_rotation)
             .service(sim_reset)
     })
     .bind(("0.0.0.0", port))?

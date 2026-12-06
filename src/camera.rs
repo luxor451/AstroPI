@@ -10,7 +10,7 @@ use camera_control::CameraController;
 
 use crate::indi_camera::{
     fifo_start_driver, fifo_stop_driver, list_indi_ccd_devices, CameraCapabilities,
-    CaptureRequest, IndiCamera, CORE_INDI_DRIVERS,
+    CaptureRequest, IndiCamera, is_protected_driver,
 };
 use crate::sim::{self, SimCamera};
 use crate::state::CameraGlobalSettings;
@@ -182,14 +182,14 @@ async fn connect_indi_from_settings(
         let already_loaded = active_driver_slot.as_deref() == Some(drv.as_str());
         if !already_loaded {
             if let Some(prev_drv) = active_driver_slot.take() {
-                if !CORE_INDI_DRIVERS.contains(&prev_drv.as_str()) {
+                if !is_protected_driver(&prev_drv) {
                     let _ = fifo_stop_driver(fifo_path, &prev_drv).await;
                 }
             }
             if let Err(e) = fifo_start_driver(fifo_path, &drv).await {
                 eprintln!("[camera] FIFO start warning for '{drv}': {e}");
             } else {
-                if !CORE_INDI_DRIVERS.contains(&drv.as_str()) {
+                if !is_protected_driver(&drv) {
                     *active_driver_slot = Some(drv.clone());
                 }
                 tokio::time::sleep(Duration::from_millis(1500)).await;

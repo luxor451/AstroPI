@@ -58,7 +58,37 @@ fn is_non_camera_device(value: &str) -> bool {
     NON_CAMERA_PATTERNS.iter().any(|pat| lower.contains(pat))
 }
 
+/// False when the node only exposes compressed streams INDI cannot decode (H.264/HEVC).
+fn has_usable_pixel_format(path: &str) -> bool {
+    let Ok(output) = std::process::Command::new("v4l2-ctl")
+        .args([&format!("--device={path}"), "--list-formats"])
+        .output()
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let fourccs: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| {
+            let after = line.split_once("]: '")?.1;
+            Some(after.split('\'').next()?.trim().to_ascii_uppercase())
+        })
+        .collect();
+    if fourccs.is_empty() {
+        return true;
+    }
+    fourccs
+        .iter()
+        .any(|f| !matches!(f.as_str(), "H264" | "HEVC" | "H265" | "VP80" | "VP90"))
+}
+
 fn is_video_capture_node(path: &str, by_id: Option<&str>) -> bool {
+    if !has_usable_pixel_format(path) {
+        return false;
+    }
     if let Ok(output) = std::process::Command::new("v4l2-ctl")
         .args([&format!("--device={path}"), "--all"])
         .output()
@@ -261,6 +291,12 @@ fn phd2_ini_path() -> Option<PathBuf> {
 
 fn indi_v4l2_config_path() -> Option<PathBuf> {
     home_dir().map(|h| h.join(".indi").join("V4L2 CCD_config.xml"))
+}
+
+/// Stable (by-id) guide camera selection. INDI only gets the short `/dev/videoN`
+/// path, which can change when the camera re-enumerates.
+fn guide_device_sidecar_path() -> Option<PathBuf> {
+    home_dir().map(|h| h.join(".config").join("astropi").join("guide_video_device"))
 }
 
 #[derive(Clone, Debug)]
@@ -491,7 +527,13 @@ pub fn read_phd2_profile() -> Phd2ProfileConfig {
         }
     }
 
-    if let Some(xml_path) = indi_v4l2_config_path() {
+    let sidecar = guide_device_sidecar_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    if let Some(dev) = sidecar {
+        cfg.video_device = dev;
+    } else if let Some(xml_path) = indi_v4l2_config_path() {
         if let Ok(xml) = std::fs::read_to_string(&xml_path) {
             if let Some(port) = extract_indi_port_from_xml(&xml) {
                 cfg.video_device = port;
@@ -621,7 +663,13 @@ pub fn write_phd2_profile(cfg: &Phd2ProfileConfig) -> Result<(), String> {
     if !trimmed_video.is_empty() {
         let xml_path = indi_v4l2_config_path()
             .ok_or_else(|| "HOME environment variable is not set".to_string())?;
-        let escaped_dev = xml_escape(trimmed_video);
+        let sidecar = guide_device_sidecar_path()
+            .ok_or_else(|| "HOME environment variable is not set".to_string())?;
+        atomic_write_file(&sidecar, &format!("{trimmed_video}\n"))?;
+
+        // INDI truncates DEVICE_PORT to 64 chars: store the short /dev/videoN path.
+        let indi_port = resolve_video_device(trimmed_video).unwrap_or_else(|| trimmed_video.to_string());
+        let escaped_dev = xml_escape(&indi_port);
         let xml_content = format!(
             "<INDIDriver>\n  <newTextVector device=\"V4L2 CCD\" name=\"DEVICE_PORT\">\n    <oneText name=\"PORT\">{escaped_dev}</oneText>\n  </newTextVector>\n  <newSwitchVector device=\"V4L2 CCD\" name=\"CCD_CAPTURE_FORMAT\">\n    <oneSwitch name=\"INDI_MONO\">On</oneSwitch>\n    <oneSwitch name=\"INDI_RGB\">Off</oneSwitch>\n  </newSwitchVector>\n  <newSwitchVector device=\"V4L2 CCD\" name=\"V4L2_FORMAT\">\n    <oneSwitch name=\"YUYV 4:2:2\">On</oneSwitch>\n    <oneSwitch name=\"Motion-JPEG\">Off</oneSwitch>\n  </newSwitchVector>\n  <newSwitchVector device=\"V4L2 CCD\" name=\"CCD_STREAM_ENCODER\">\n    <oneSwitch name=\"RAW\">On</oneSwitch>\n    <oneSwitch name=\"MJPEG\">Off</oneSwitch>\n  </newSwitchVector>\n  <newSwitchVector device=\"V4L2 CCD\" name=\"Stack\">\n    <oneSwitch name=\"None\">On</oneSwitch>\n    <oneSwitch name=\"Mean\">Off</oneSwitch>\n    <oneSwitch name=\"Additive\">Off</oneSwitch>\n  </newSwitchVector>\n</INDIDriver>\n"
         );
@@ -631,57 +679,454 @@ pub fn write_phd2_profile(cfg: &Phd2ProfileConfig) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn apply_indi_v4l2_device(
-    host: &str,
-    port: u16,
-    device_name: &str,
-    video_device: &str,
-) {
-    let trimmed_video = video_device.trim();
-    if trimmed_video.is_empty() {
-        return;
+
+// ---------------------------------------------------------------------------
+// Guide camera preparation over the INDI wire protocol (TCP :7624).
+//
+// * `indi_v4l2_ccd` truncates DEVICE_PORT to 64 chars, so the stable
+//   `/dev/v4l/by-id/...` path is resolved to its short `/dev/videoN` target.
+// * The driver does not persist V4L2_FORMAT / V4L2_SIZE_DISCRETE: on connect it
+//   adopts whatever mode the UVC device currently has (Motion-JPEG 1920x1080
+//   after the camera re-enumerates), so the capture mode is enforced each time
+//   PHD2 connects its equipment. Only properties that differ are changed,
+//   which makes this safe to call while PHD2 is already looping.
+// ---------------------------------------------------------------------------
+
+/// Resolve a (possibly symlinked) video device path to the real `/dev/videoN` node.
+pub fn resolve_video_device(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    std::fs::canonicalize(trimmed)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+type IndiProps = HashMap<String, Vec<(String, String)>>;
+
+fn xml_attr(open_tag: &str, key: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pat = format!("{key}={quote}");
+        let mut search_from = 0;
+        while let Some(rel) = open_tag[search_from..].find(&pat) {
+            let idx = search_from + rel;
+            let preceded_by_ws = idx > 0
+                && open_tag[..idx]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_whitespace());
+            let val_start = idx + pat.len();
+            if preceded_by_ws {
+                let end = open_tag[val_start..].find(quote)?;
+                return Some(xml_unescape(&open_tag[val_start..val_start + end]));
+            }
+            search_from = val_start;
+        }
+    }
+    None
+}
+
+/// Parse `<child name="X" ...>value</child>` entries of a vector element.
+fn parse_vector_children(element: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(open_end) = element.find('>') else {
+        return out;
+    };
+    let mut rest = &element[open_end + 1..];
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt..];
+        if rest.starts_with("</") {
+            break;
+        }
+        let Some(gt) = rest.find('>') else { break };
+        let open_tag = &rest[..=gt];
+        let tag: String = rest[1..]
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/')
+            .collect();
+        let name = xml_attr(open_tag, "name");
+        if open_tag.ends_with("/>") {
+            if let Some(n) = name {
+                out.push((n, String::new()));
+            }
+            rest = &rest[gt + 1..];
+            continue;
+        }
+        let close = format!("</{tag}>");
+        let body_start = gt + 1;
+        let Some(close_rel) = rest[body_start..].find(&close) else {
+            break;
+        };
+        if let Some(n) = name {
+            let value = xml_unescape(rest[body_start..body_start + close_rel].trim());
+            out.push((n, value));
+        }
+        rest = &rest[body_start + close_rel + close.len()..];
+    }
+    out
+}
+
+struct IndiSession {
+    stream: TcpStream,
+    buf: String,
+    device: String,
+    props: IndiProps,
+}
+
+impl IndiSession {
+    async fn open(host: &str, port: u16, device: &str) -> Result<Self, String> {
+        let addr = format!("{host}:{port}");
+        let stream = match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
+            .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(format!("INDI server {addr} unreachable: {e}")),
+            Err(_) => return Err(format!("INDI server {addr} connection timed out")),
+        };
+        let mut session = Self {
+            stream,
+            buf: String::new(),
+            device: device.to_string(),
+            props: HashMap::new(),
+        };
+        let esc = xml_escape(device);
+        session
+            .send(&format!("<getProperties version=\"1.7\" device=\"{esc}\"/>\n"))
+            .await?;
+        Ok(session)
     }
 
-    let addr = format!("{host}:{port}");
-    let Ok(Ok(mut stream)) =
-        tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(&addr)).await
-    else {
-        return;
-    };
+    async fn send(&mut self, xml: &str) -> Result<(), String> {
+        self.stream
+            .write_all(xml.as_bytes())
+            .await
+            .map_err(|e| format!("INDI write failed: {e}"))?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|e| format!("INDI write failed: {e}"))
+    }
 
-    let esc_device = xml_escape(device_name);
-    let esc_video = xml_escape(trimmed_video);
+    /// Read from the socket for at most `max_wait`, parsing complete elements.
+    /// Returns whether any data arrived.
+    async fn pump(&mut self, max_wait: Duration) -> Result<bool, String> {
+        use tokio::io::AsyncReadExt;
+        let mut chunk = [0u8; 16384];
+        match tokio::time::timeout(max_wait, self.stream.read(&mut chunk)).await {
+            Err(_) => Ok(false),
+            Ok(Ok(0)) => Err("INDI server closed the connection".to_string()),
+            Ok(Ok(n)) => {
+                self.buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                self.parse_buffer();
+                Ok(true)
+            }
+            Ok(Err(e)) => Err(format!("INDI read failed: {e}")),
+        }
+    }
 
-    let disconnect_xml = format!(
-        "<newSwitchVector device=\"{esc_device}\" name=\"CONNECTION\"><oneSwitch name=\"DISCONNECT\">On</oneSwitch></newSwitchVector>\n"
-    );
-    let _ = stream.write_all(disconnect_xml.as_bytes()).await;
-    let _ = stream.flush().await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    fn parse_buffer(&mut self) {
+        loop {
+            let Some(start) = self.buf.find('<') else {
+                self.buf.clear();
+                return;
+            };
+            if start > 0 {
+                self.buf.drain(..start);
+            }
+            let Some(open_gt) = self.buf.find('>') else {
+                return;
+            };
+            let tag: String = self.buf[1..]
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/')
+                .collect();
+            if tag.is_empty() || self.buf[..open_gt].ends_with('/') {
+                let element = self.buf[..=open_gt].to_string();
+                self.buf.drain(..=open_gt);
+                self.handle_element(&tag, &element);
+                continue;
+            }
+            let close = format!("</{tag}>");
+            let Some(close_idx) = self.buf.find(&close) else {
+                // Incomplete element; guard against unbounded growth (e.g. BLOBs).
+                if self.buf.len() > 4 * 1024 * 1024 {
+                    self.buf.clear();
+                }
+                return;
+            };
+            let end = close_idx + close.len();
+            let element = self.buf[..end].to_string();
+            self.buf.drain(..end);
+            self.handle_element(&tag, &element);
+        }
+    }
 
-    let port_xml = format!(
-        "<newTextVector device=\"{esc_device}\" name=\"DEVICE_PORT\"><oneText name=\"PORT\">{esc_video}</oneText></newTextVector>\n"
-    );
-    let _ = stream.write_all(port_xml.as_bytes()).await;
-    let _ = stream.flush().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    fn handle_element(&mut self, tag: &str, element: &str) {
+        let open_tag = element.split('>').next().unwrap_or_default();
+        if xml_attr(open_tag, "device").as_deref() != Some(self.device.as_str()) {
+            return;
+        }
+        let name = xml_attr(open_tag, "name");
+        if tag == "delProperty" {
+            match name {
+                Some(n) => {
+                    self.props.remove(&n);
+                }
+                None => self.props.clear(),
+            }
+            return;
+        }
+        let Some(name) = name else { return };
+        if tag.starts_with("def") && tag.ends_with("Vector") {
+            self.props.insert(name, parse_vector_children(element));
+        } else if tag.starts_with("set") && tag.ends_with("Vector") {
+            let updates = parse_vector_children(element);
+            let entry = self.props.entry(name).or_default();
+            for (elem, val) in updates {
+                match entry.iter_mut().find(|(e, _)| *e == elem) {
+                    Some(slot) => slot.1 = val,
+                    None => entry.push((elem, val)),
+                }
+            }
+        }
+    }
 
-    let connect_xml = format!(
-        "<newSwitchVector device=\"{esc_device}\" name=\"CONNECTION\"><oneSwitch name=\"CONNECT\">On</oneSwitch></newSwitchVector>\n"
-    );
-    let _ = stream.write_all(connect_xml.as_bytes()).await;
-    let _ = stream.flush().await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    fn value(&self, prop: &str, elem: &str) -> Option<&str> {
+        self.props
+            .get(prop)?
+            .iter()
+            .find(|(e, _)| e == elem)
+            .map(|(_, v)| v.as_str())
+    }
 
-    let format_and_save_xml = format!(
-        "<newSwitchVector device=\"{esc_device}\" name=\"CCD_CAPTURE_FORMAT\"><oneSwitch name=\"INDI_MONO\">On</oneSwitch><oneSwitch name=\"INDI_RGB\">Off</oneSwitch></newSwitchVector>\n\
-         <newSwitchVector device=\"{esc_device}\" name=\"V4L2_FORMAT\"><oneSwitch name=\"YUYV 4:2:2\">On</oneSwitch><oneSwitch name=\"Motion-JPEG\">Off</oneSwitch></newSwitchVector>\n\
-         <newSwitchVector device=\"{esc_device}\" name=\"CCD_STREAM_ENCODER\"><oneSwitch name=\"RAW\">On</oneSwitch><oneSwitch name=\"MJPEG\">Off</oneSwitch></newSwitchVector>\n\
-         <newSwitchVector device=\"{esc_device}\" name=\"Stack\"><oneSwitch name=\"None\">On</oneSwitch><oneSwitch name=\"Mean\">Off</oneSwitch><oneSwitch name=\"Additive\">Off</oneSwitch></newSwitchVector>\n\
-         <newSwitchVector device=\"{esc_device}\" name=\"CONFIG_PROCESS\"><oneSwitch name=\"CONFIG_SAVE\">On</oneSwitch></newSwitchVector>\n"
-    );
+    fn is_on(&self, prop: &str, elem: &str) -> bool {
+        self.value(prop, elem) == Some("On")
+    }
 
-    let _ = stream.write_all(format_and_save_xml.as_bytes()).await;
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
+    async fn wait_until(
+        &mut self,
+        timeout: Duration,
+        pred: impl Fn(&Self) -> bool,
+    ) -> Result<bool, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if pred(self) {
+                return Ok(true);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            self.pump((deadline - now).min(Duration::from_millis(250)))
+                .await?;
+        }
+    }
+
+    /// Drain messages until the server has been quiet for `idle` (at most `max`),
+    /// so a whole property burst (getProperties reply, connect) is received.
+    async fn drain_until_idle(&mut self, idle: Duration, max: Duration) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + max;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            if !self.pump(idle.min(deadline - now)).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Drain incoming messages for a fixed period (lets the driver redefine properties).
+    async fn settle(&mut self, period: Duration) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + period;
+        while tokio::time::Instant::now() < deadline {
+            let left = deadline - tokio::time::Instant::now();
+            self.pump(left.min(Duration::from_millis(250))).await?;
+        }
+        Ok(())
+    }
+
+    async fn set_switch_on(&mut self, prop: &str, elem: &str) -> Result<bool, String> {
+        let xml = format!(
+            "<newSwitchVector device=\"{}\" name=\"{}\"><oneSwitch name=\"{}\">On</oneSwitch></newSwitchVector>\n",
+            xml_escape(&self.device),
+            xml_escape(prop),
+            xml_escape(elem)
+        );
+        self.send(&xml).await?;
+        let (p, e) = (prop.to_string(), elem.to_string());
+        self.wait_until(Duration::from_secs(5), move |s| s.is_on(&p, &e))
+            .await
+    }
+
+    fn switch_elements(&self, prop: &str) -> Vec<String> {
+        self.props
+            .get(prop)
+            .map(|v| v.iter().map(|(e, _)| e.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn on_element(&self, prop: &str) -> Option<String> {
+        self.props
+            .get(prop)?
+            .iter()
+            .find(|(_, v)| v == "On")
+            .map(|(e, _)| e.clone())
+    }
+}
+
+fn parse_size(label: &str) -> Option<u64> {
+    let (w, h) = label.trim().split_once(['x', 'X'])?;
+    Some(w.trim().parse::<u64>().ok()? * h.trim().parse::<u64>().ok()?)
+}
+
+fn prep_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Make the INDI V4L2 guide camera usable by PHD2:
+/// short `/dev/videoN` DEVICE_PORT, connected, YUYV (lossless) at its largest
+/// size, mono capture and RAW stream encoding. Returns a short summary.
+///
+/// `Ok(None)` means there is nothing to prepare (non-V4L2 camera or none selected).
+pub async fn prepare_guide_camera() -> Result<Option<String>, String> {
+    // Sim mode guides with PHD2's Simulator camera; there is no V4L2 device to set up.
+    if crate::sim::enabled() {
+        return Ok(None);
+    }
+    let _guard = prep_lock().lock().await;
+
+    let cfg = tokio::task::spawn_blocking(read_phd2_profile)
+        .await
+        .map_err(|e| format!("Failed to read PHD2 profile: {e}"))?;
+    if !cfg.indi_camera.to_ascii_lowercase().contains("v4l2") {
+        return Ok(None);
+    }
+    let selected = cfg.video_device.trim().to_string();
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let resolved = resolve_video_device(&selected)
+        .ok_or_else(|| format!("Guide camera {selected} is not plugged in"))?;
+
+    let device = cfg.indi_camera.clone();
+    let mut s = IndiSession::open(&cfg.indi_host, cfg.indi_port, &device).await?;
+
+    let ready = s
+        .wait_until(Duration::from_secs(10), |s| {
+            s.props.contains_key("CONNECTION") && s.props.contains_key("DEVICE_PORT")
+        })
+        .await?;
+    if !ready {
+        return Err(format!("INDI device '{device}' is not loaded in indiserver"));
+    }
+    s.drain_until_idle(Duration::from_millis(500), Duration::from_secs(5))
+        .await?;
+
+    let mut changed = false;
+    let mut connected = s.is_on("CONNECTION", "CONNECT");
+
+    if s.value("DEVICE_PORT", "PORT") != Some(resolved.as_str()) {
+        if connected {
+            s.set_switch_on("CONNECTION", "DISCONNECT").await?;
+            connected = false;
+        }
+        let xml = format!(
+            "<newTextVector device=\"{}\" name=\"DEVICE_PORT\"><oneText name=\"PORT\">{}</oneText></newTextVector>\n",
+            xml_escape(&device),
+            xml_escape(&resolved)
+        );
+        s.send(&xml).await?;
+        let want = resolved.clone();
+        if !s
+            .wait_until(Duration::from_secs(5), move |s| {
+                s.value("DEVICE_PORT", "PORT") == Some(want.as_str())
+            })
+            .await?
+        {
+            return Err(format!("INDI did not accept DEVICE_PORT {resolved}"));
+        }
+        changed = true;
+    }
+
+    if !connected {
+        let xml = format!(
+            "<newSwitchVector device=\"{}\" name=\"CONNECTION\"><oneSwitch name=\"CONNECT\">On</oneSwitch></newSwitchVector>\n",
+            xml_escape(&device)
+        );
+        s.send(&xml).await?;
+        changed = true;
+    }
+    let ok = s
+        .wait_until(Duration::from_secs(15), |s| {
+            s.is_on("CONNECTION", "CONNECT") && s.props.contains_key("V4L2_FORMAT")
+        })
+        .await?;
+    if !ok {
+        return Err(format!("V4L2 camera on {resolved} failed to connect in INDI"));
+    }
+    // Let the driver finish defining its properties (V4L2_SIZE_DISCRETE etc.).
+    s.drain_until_idle(Duration::from_millis(500), Duration::from_secs(5))
+        .await?;
+
+    // Pixel format: prefer lossless YUYV over Motion-JPEG.
+    if let Some(yuyv) = s
+        .switch_elements("V4L2_FORMAT")
+        .into_iter()
+        .find(|e| e.to_ascii_uppercase().contains("YUYV"))
+    {
+        if !s.is_on("V4L2_FORMAT", &yuyv) {
+            if !s.set_switch_on("V4L2_FORMAT", &yuyv).await? {
+                return Err(format!("Failed to select V4L2 format {yuyv}"));
+            }
+            // The driver redefines V4L2_SIZE_DISCRETE for the new format.
+            s.settle(Duration::from_millis(1500)).await?;
+            changed = true;
+        }
+    }
+
+    // Frame size: largest available for the current format.
+    if let Some(best) = s
+        .switch_elements("V4L2_SIZE_DISCRETE")
+        .into_iter()
+        .filter_map(|e| parse_size(&e).map(|area| (area, e)))
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, e)| e)
+    {
+        if !s.is_on("V4L2_SIZE_DISCRETE", &best) {
+            if !s.set_switch_on("V4L2_SIZE_DISCRETE", &best).await? {
+                return Err(format!("Failed to select V4L2 size {best}"));
+            }
+            changed = true;
+        }
+    }
+
+    for (prop, elem) in [("CCD_CAPTURE_FORMAT", "INDI_MONO"), ("CCD_STREAM_ENCODER", "RAW")] {
+        if s.switch_elements(prop).iter().any(|e| e == elem) && !s.is_on(prop, elem) {
+            if !s.set_switch_on(prop, elem).await? {
+                return Err(format!("Failed to set {prop}.{elem}"));
+            }
+            changed = true;
+        }
+    }
+
+    if changed {
+        let xml = format!(
+            "<newSwitchVector device=\"{}\" name=\"CONFIG_PROCESS\"><oneSwitch name=\"CONFIG_SAVE\">On</oneSwitch></newSwitchVector>\n",
+            xml_escape(&device)
+        );
+        s.send(&xml).await?;
+        s.settle(Duration::from_millis(300)).await?;
+    }
+    let _ = s.stream.shutdown().await;
+
+    let fmt = s.on_element("V4L2_FORMAT").unwrap_or_else(|| "?".into());
+    let size = s.on_element("V4L2_SIZE_DISCRETE").unwrap_or_else(|| "?".into());
+    let mono = if s.is_on("CCD_CAPTURE_FORMAT", "INDI_MONO") { " mono" } else { "" };
+    Ok(Some(format!(
+        "Guide camera ready on {resolved} ({fmt} {size}{mono})"
+    )))
 }

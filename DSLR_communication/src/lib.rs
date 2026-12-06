@@ -128,14 +128,14 @@ impl CameraController {
 
     // ===== Private methods =====
 
-    /// Return true if the camera's shutterspeed widget contains the given
-    /// exposure value (rounded to the nearest integer second).
+    /// Return true if the camera's shutterspeed widget has a speed for this
+    /// exposure (see [`pick_shutter_choice`]).
     async fn supports_shutter_speed(&self, exposure_seconds: f64) -> bool {
         let Ok(widget): Result<RadioWidget> = self.camera.config_key("shutterspeed").await else {
             return false;
         };
-        let target = (exposure_seconds.round() as u64).to_string();
-        widget.choices_iter().any(|c| c == target)
+        let choices: Vec<String> = widget.choices_iter().collect();
+        pick_shutter_choice(&choices, exposure_seconds).is_some()
     }
 
     async fn set_iso(&self, iso: u64) -> Result<()> {
@@ -190,13 +190,12 @@ impl CameraController {
         let widget: RadioWidget = self.camera.config_key("shutterspeed").await?;
         let prev_choice = widget.choice();
 
-        // Match against the rounded integer representation used by camera firmware.
-        let target = (exposure_seconds.round() as u64).to_string();
+        // Match against the camera's own list ("1/4000", "0.3", "30", "1/250s"…).
         let choices: Vec<String> = widget.choices_iter().collect();
-        let matched = choices.iter().find(|c| *c == &target);
+        let matched = pick_shutter_choice(&choices, exposure_seconds);
 
         let choice = match matched {
-            Some(c) => c.clone(),
+            Some(c) => c,
             None => {
                 return Err(Error::from(format!(
                     "Shutter speed {}s not available on camera. Options: {:?}",
@@ -362,4 +361,70 @@ impl CameraController {
     }
 }
 
+/// Parse a gphoto2 shutterspeed choice into seconds: "1/4000", "0.3", "30",
+/// "1/250s", "2.5s". Returns None for "bulb", "time" and other non-speeds.
+fn parse_shutter_choice(choice: &str) -> Option<f64> {
+    let t = choice.trim().trim_end_matches('s').trim();
+    let v = match t.split_once('/') {
+        Some((num, den)) => num.trim().parse::<f64>().ok()? / den.trim().parse::<f64>().ok()?,
+        None => t.parse::<f64>().ok()?,
+    };
+    (v.is_finite() && v > 0.0).then_some(v)
+}
 
+/// Pick the camera shutter speed for an exposure.
+///
+/// From 1 s up, only a listed speed equal to the request (within 2 %) is used;
+/// anything else goes to bulb, which times long exposures exactly.
+/// Below 1 s the nearest listed speed (in stops) is always used: bulb cannot
+/// time a fraction of a second over USB, and a Moon or Sun frame at the
+/// nearest 1/3-stop speed is what the user wants.
+pub(crate) fn pick_shutter_choice(choices: &[String], exposure_seconds: f64) -> Option<String> {
+    if !(exposure_seconds > 0.0) {
+        return None;
+    }
+    let (best, stops) = choices
+        .iter()
+        .filter_map(|c| parse_shutter_choice(c).map(|v| (c, (v / exposure_seconds).log2().abs())))
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    (exposure_seconds < 1.0 || stops <= 0.03).then(|| best.clone())
+}
+
+#[cfg(test)]
+mod shutter_tests {
+    use super::*;
+
+    fn canon() -> Vec<String> {
+        ["bulb", "30", "15", "2", "1", "0.8", "0.5", "0.3", "1/4", "1/250", "1/1000", "1/4000"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn parses_gphoto2_speed_formats() {
+        assert_eq!(parse_shutter_choice("1/4000"), Some(0.00025));
+        assert_eq!(parse_shutter_choice("0.3"), Some(0.3));
+        assert_eq!(parse_shutter_choice("30"), Some(30.0));
+        assert_eq!(parse_shutter_choice("1/250s"), Some(0.004));
+        assert_eq!(parse_shutter_choice("bulb"), None);
+    }
+
+    #[test]
+    fn picks_listed_fractional_speeds() {
+        assert_eq!(pick_shutter_choice(&canon(), 0.001).as_deref(), Some("1/1000"));
+        assert_eq!(pick_shutter_choice(&canon(), 0.00025).as_deref(), Some("1/4000"));
+        assert_eq!(pick_shutter_choice(&canon(), 0.5).as_deref(), Some("0.5"));
+        assert_eq!(pick_shutter_choice(&canon(), 30.0).as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn sub_second_takes_nearest_long_falls_back_to_bulb() {
+        // 1/320 is not listed: nearest is 1/250.
+        assert_eq!(pick_shutter_choice(&canon(), 1.0 / 320.0).as_deref(), Some("1/250"));
+        // 5 s and 25 s are not listed: None, so bulb times them exactly.
+        assert_eq!(pick_shutter_choice(&canon(), 5.0), None);
+        assert_eq!(pick_shutter_choice(&canon(), 25.0), None);
+        assert_eq!(pick_shutter_choice(&canon(), 120.0), None);
+    }
+}

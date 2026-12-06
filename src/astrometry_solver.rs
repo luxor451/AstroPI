@@ -5,8 +5,10 @@
 //! the full astrometry.net C code in Rust and lets us reuse the existing
 //! Python/rawpy star-extraction pipeline.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use astro_pi_plate_solving::{CameraConfig, CoordinateEquatorial, PlateSolvingResult};
 
@@ -121,7 +123,14 @@ pub fn solve_with_astrometry(
     let script_str = script.to_str().unwrap_or("scripts/raw_tools.py");
     println!("[astrometry] using script: {script_str}");
 
-    let output = std::process::Command::new("python3")
+    let timeout_secs: u64 = std::env::var("ASTROPI_SOLVE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(25)
+        .max(5);
+    let timeout = Duration::from_secs(timeout_secs);
+
+    let mut child = std::process::Command::new("python3")
         .args([
             script_str,
             "solve",
@@ -132,27 +141,80 @@ pub fn solve_with_astrometry(
             &format!("{scale_high:.4}"),
             &format!("{radius_deg:.1}"),
         ])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Failed to spawn raw_tools.py: {e}"))?;
+
+    let mut stdout_pipe = child.stdout.take().ok_or("missing solver stdout pipe")?;
+    let mut stderr_pipe = child.stderr.take().ok_or("missing solver stderr pipe")?;
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let status = loop {
+        if let Some(st) = child
+            .try_wait()
+            .map_err(|e| format!("Failed waiting on raw_tools.py: {e}"))?
+        {
+            break st;
+        }
+        if t0.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let stderr_bytes = stderr_handle.join().unwrap_or_default();
+            let elapsed = t0.elapsed().as_secs_f64();
+            if !stderr_bytes.is_empty() {
+                eprintln!("[astrometry] stderr (timed out): {}", String::from_utf8_lossy(&stderr_bytes));
+            }
+            println!("[astrometry] Timed out after {elapsed:.1}s — returning no solution");
+            return Ok(PlateSolvingResult {
+                matched_quads_count: 0,
+                coeffs_x: None,
+                coeffs_y: None,
+                transform: None,
+                optical_axis_ra: 0.0,
+                optical_axis_dec: 0.0,
+                spiral_iterations: 0,
+                solution_ra_deg: ra_deg,
+                solution_dec_deg: dec_deg,
+                rotation_deg: 0.0,
+                scale_arcsec_per_pixel: 0.0,
+                is_mirrored: false,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
 
     let elapsed = t0.elapsed().as_secs_f64();
 
-    if !output.stderr.is_empty() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr_bytes.is_empty() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         // Print but don't treat as fatal – astrometry.net writes progress to stderr.
         eprintln!("[astrometry] stderr: {stderr}");
     }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!(
             "raw_tools.py exited with status {}: {stderr}",
-            output.status
+            status
         )
         .into());
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stdout = stdout.trim();
 
     let parsed: serde_json::Value = serde_json::from_str(stdout)
@@ -187,6 +249,7 @@ pub fn solve_with_astrometry(
     let scale = parsed["scale_arcsec_per_pixel"]
         .as_f64()
         .unwrap_or(expected_scale);
+    let rotation_deg = parsed["rotation_deg"].as_f64().unwrap_or(0.0);
     let logodds = parsed["logodds"].as_f64().unwrap_or(0.0);
 
     let ra_rad = ra_solved_deg.to_radians();
@@ -194,7 +257,7 @@ pub fn solve_with_astrometry(
 
     println!(
         "[astrometry] Solution: RA={ra_solved_deg:.4}° Dec={dec_solved_deg:.4}°  \
-         scale={scale:.3} arcsec/pix  logodds={logodds:.1}  ({elapsed:.1}s)"
+         scale={scale:.3} arcsec/pix  rot={rotation_deg:.1}°  logodds={logodds:.1}  ({elapsed:.1}s)"
     );
 
     // Use a non-None coeffs_x to signal success to callers.
@@ -208,7 +271,7 @@ pub fn solve_with_astrometry(
         spiral_iterations: 0,
         solution_ra_deg: ra_solved_deg,
         solution_dec_deg: dec_solved_deg,
-        rotation_deg: 0.0,
+        rotation_deg,
         scale_arcsec_per_pixel: scale,
         is_mirrored: false,
     })

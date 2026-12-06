@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::phd2_client::Phd2Status;
 use crate::phd2_config::{
-    apply_indi_v4l2_device, list_v4l2_devices, read_phd2_profile, write_phd2_profile,
+    list_v4l2_devices, prepare_guide_camera, read_phd2_profile, write_phd2_profile,
     Phd2ProfileConfig,
 };
 use crate::state::{AppState, GuideSettings};
@@ -340,15 +340,20 @@ pub async fn guider_profile_save(
         }
     }
 
-    // 3. Best-effort live INDI DEVICE_PORT update if video_device is set.
-    if !cfg.video_device.trim().is_empty() {
-        apply_indi_v4l2_device(
-            &cfg.indi_host,
-            cfg.indi_port,
-            &cfg.indi_camera,
-            &cfg.video_device,
-        )
-        .await;
+    // 3. Point INDI at the selected camera (short /dev/videoN path) and enforce
+    //    its capture mode. Non-fatal: PHD2 reports camera errors on connect.
+    match prepare_guide_camera().await {
+        Ok(Some(msg)) => {
+            println!("{msg}");
+            let _ = data.event_sender.send(msg);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("Guide camera setup failed: {e}");
+            let _ = data
+                .event_sender
+                .send(format!("Guide camera setup failed: {e}"));
+        }
     }
 
     // 4. Start PHD2 again (systemd service, falling back to detached xvfb-run).
@@ -475,7 +480,7 @@ fn fits_to_preview_jpeg(fits_path: &Path) -> Result<Vec<u8>, String> {
         _ => unreachable!(),
     }
 
-    let step = (count / 4096).max(1);
+    let step = (count / 16384).max(1);
     let mut samples: Vec<f32> = values
         .iter()
         .step_by(step)
@@ -486,14 +491,27 @@ fn fits_to_preview_jpeg(fits_path: &Path) -> Result<Vec<u8>, String> {
         return Err("No finite pixels in FITS image".to_string());
     }
     samples.sort_by(|a, b| a.total_cmp(b));
+    let median = samples[samples.len() / 2];
 
-    let lo = samples[samples.len() * 5 / 100];
-    let hi_idx = (samples.len() * 997 / 1000).min(samples.len() - 1);
-    let mut hi = samples[hi_idx];
-    if hi <= lo {
-        hi = lo + 1.0;
-    }
+    let mut devs: Vec<f32> = samples.iter().map(|&v| (v - median).abs()).collect();
+    devs.sort_by(|a, b| a.total_cmp(b));
+    let mad = devs[devs.len() / 2];
+    let sigma = (mad * 1.4826).max(1.0);
+
+    let max_val = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(median, f32::max);
+
+    let lo = median + 0.75 * sigma;
+    let hi = max_val
+        .min(median + 25.0 * sigma)
+        .max(median + 8.0 * sigma)
+        .max(lo + 1.0);
     let span = hi - lo;
+    let k = 6.0_f32;
+    let asinh_k = k.asinh();
 
     let gray_pixels: Vec<u8> = values
         .into_iter()
@@ -503,7 +521,9 @@ fn fits_to_preview_jpeg(fits_path: &Path) -> Result<Vec<u8>, String> {
             } else {
                 0.0
             };
-            (norm.powf(0.55) * 255.0).round().clamp(0.0, 255.0) as u8
+            ((k * norm).asinh() / asinh_k * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8
         })
         .collect();
 
@@ -548,5 +568,68 @@ pub async fn guider_frame(data: web::Data<AppState>) -> impl Responder {
             .body(jpeg),
         Ok(Err(e)) => HttpResponse::InternalServerError().body(e),
         Err(e) => HttpResponse::InternalServerError().body(format!("Frame task panicked: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fits_to_preview_jpeg;
+
+    #[test]
+    fn fits_stretch_keeps_background_dark_and_stars_bright() {
+        let w = 64usize;
+        let h = 64usize;
+        let cards = [
+            "SIMPLE  =                    T",
+            "BITPIX  =                   16",
+            "NAXIS   =                    2",
+            "NAXIS1  =                   64",
+            "NAXIS2  =                   64",
+            "END",
+        ];
+        let mut buf = Vec::new();
+        for card in cards {
+            let mut rec = [b' '; 80];
+            let b = card.as_bytes();
+            rec[..b.len()].copy_from_slice(b);
+            buf.extend_from_slice(&rec);
+        }
+        buf.resize(2880, b' ');
+
+        for y in 0..h {
+            for x in 0..w {
+                let is_star = (31..=33).contains(&x) && (31..=33).contains(&y);
+                let val: i16 = if is_star {
+                    8000
+                } else {
+                    let noise = (((x * 37 + y * 17) % 31) as i16) - 15;
+                    1000 + noise
+                };
+                buf.extend_from_slice(&val.to_be_bytes());
+            }
+        }
+        let rem = buf.len() % 2880;
+        if rem != 0 {
+            buf.resize(buf.len() + (2880 - rem), 0);
+        }
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "astropi_guider_stretch_test_{}.fits",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &buf).expect("write temp fits");
+        let jpeg = fits_to_preview_jpeg(&tmp_path).expect("fits_to_preview_jpeg");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .expect("decode jpeg")
+            .to_luma8();
+        let mut pixels: Vec<u8> = img.into_raw();
+        pixels.sort_unstable();
+        let median_px = pixels[pixels.len() / 2];
+        let max_px = *pixels.last().unwrap();
+
+        assert!(median_px < 25, "expected dark background, got median={median_px}");
+        assert!(max_px > 200, "expected bright star, got max={max_px}");
     }
 }

@@ -20,7 +20,12 @@ use tokio::net::TcpStream;
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
 use tokio::task::AbortHandle;
 
-pub const CORE_INDI_DRIVERS: &[&str] = &["indi_eqmod_telescope", "indi_v4l2_ccd"];
+/// Drivers the camera code must never stop: the V4L2 guide camera and
+/// whichever mount driver is loaded (see `mount_config`).
+pub fn is_protected_driver(driver: &str) -> bool {
+    let d = driver.trim();
+    d == "indi_v4l2_ccd" || d == crate::mount_config::active_mount_driver()
+}
 pub const DEFAULT_INDI_FIFO: &str = "/tmp/astropi_indi.fifo";
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -177,10 +182,12 @@ pub fn create_indi_fifo(fifo_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Start `indiserver` with the fixed drivers plus `extra_drivers`
+/// (the chosen mount driver, then the camera driver), skipping duplicates.
 pub fn spawn_indiserver(
     fifo_path: &Path,
     port: u16,
-    extra_driver: Option<&str>,
+    extra_drivers: &[&str],
 ) -> std::io::Result<std::process::Child> {
     create_indi_fifo(fifo_path)?;
 
@@ -190,18 +197,15 @@ pub fn spawn_indiserver(
         "-f".to_string(),
         fifo_path.to_string_lossy().into_owned(),
     ];
-    // Core drivers: EQMod + V4L2 guide camera, or the telescope simulator in sim mode.
-    args.extend(crate::sim::indi_drivers().iter().map(|d| d.to_string()));
-
-    if let Some(drv) = extra_driver {
+    // Fixed drivers: the V4L2 guide camera (none in sim mode).
+    let mut drivers: Vec<String> = crate::sim::indi_drivers().iter().map(|d| d.to_string()).collect();
+    for drv in extra_drivers {
         let drv = drv.trim();
-        if !drv.is_empty()
-            && !CORE_INDI_DRIVERS.contains(&drv)
-            && validate_driver_name(drv).is_ok()
-        {
-            args.push(drv.to_string());
+        if !drv.is_empty() && validate_driver_name(drv).is_ok() && !drivers.iter().any(|d| d == drv) {
+            drivers.push(drv.to_string());
         }
     }
+    args.extend(drivers);
 
     std::process::Command::new("indiserver").args(&args).spawn()
 }
@@ -245,13 +249,19 @@ pub async fn fifo_start_driver(fifo_path: &Path, driver: &str) -> Result<(), Str
 pub async fn fifo_stop_driver(fifo_path: &Path, driver: &str) -> Result<(), String> {
     validate_driver_name(driver)?;
     let trimmed = driver.trim();
-    if CORE_INDI_DRIVERS.contains(&trimmed) {
+    if is_protected_driver(trimmed) {
         return Err(format!(
             "Refusing to stop core INDI driver '{trimmed}'"
         ));
     }
     let cmd = format!("stop {}\n", trimmed);
     write_fifo_command(fifo_path, cmd).await
+}
+
+/// Stop a driver even if it is protected (used when swapping the mount driver).
+pub async fn fifo_stop_driver_unchecked(fifo_path: &Path, driver: &str) -> Result<(), String> {
+    validate_driver_name(driver)?;
+    write_fifo_command(fifo_path, format!("stop {}\n", driver.trim())).await
 }
 
 // -----------------------------------------------------------------------------
@@ -278,7 +288,7 @@ fn find_installed_binary(name: &str) -> bool {
     false
 }
 
-fn parse_indi_xml_file(path: &Path, out: &mut Vec<IndiCameraDriver>) {
+fn parse_indi_xml_file(path: &Path, dev_group: &str, out: &mut Vec<IndiCameraDriver>) {
     let Ok(content) = std::fs::read_to_string(path) else {
         return;
     };
@@ -290,7 +300,7 @@ fn parse_indi_xml_file(path: &Path, out: &mut Vec<IndiCameraDriver>) {
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "devGroup")
     {
-        if group.attribute("group") != Some("CCDs") {
+        if group.attribute("group") != Some(dev_group) {
             continue;
         }
         for dev in group
@@ -328,13 +338,25 @@ fn parse_indi_xml_file(path: &Path, out: &mut Vec<IndiCameraDriver>) {
 }
 
 pub fn discover_indi_camera_drivers() -> Vec<IndiCameraDriver> {
+    discover_indi_drivers("CCDs", "_ccd")
+}
+
+/// Installed INDI mount drivers (`<devGroup group="Telescopes">`), e.g. EQMod,
+/// Celestron, iOptron, LX200 / OnStep, Sky-Watcher AZ-GTi, Telescope Simulator.
+pub fn discover_indi_mount_drivers() -> Vec<IndiCameraDriver> {
+    discover_indi_drivers("Telescopes", "_telescope")
+}
+
+/// Drivers listed under `dev_group` in `/usr/share/indi/*.xml` whose binary is
+/// installed, plus any `indi_*<bin_suffix>` binary without an XML entry.
+pub fn discover_indi_drivers(dev_group: &str, bin_suffix: &str) -> Vec<IndiCameraDriver> {
     let mut raw = Vec::new();
     let indi_dir = Path::new("/usr/share/indi");
 
     if indi_dir.is_dir() {
         let drivers_xml = indi_dir.join("drivers.xml");
         if drivers_xml.is_file() {
-            parse_indi_xml_file(&drivers_xml, &mut raw);
+            parse_indi_xml_file(&drivers_xml, dev_group, &mut raw);
         }
         if let Ok(entries) = std::fs::read_dir(indi_dir) {
             for entry in entries.flatten() {
@@ -342,7 +364,7 @@ pub fn discover_indi_camera_drivers() -> Vec<IndiCameraDriver> {
                 if p.extension().and_then(|e| e.to_str()) == Some("xml")
                     && p.file_name().and_then(|n| n.to_str()) != Some("drivers.xml")
                 {
-                    parse_indi_xml_file(&p, &mut raw);
+                    parse_indi_xml_file(&p, dev_group, &mut raw);
                 }
             }
         }
@@ -358,16 +380,16 @@ pub fn discover_indi_camera_drivers() -> Vec<IndiCameraDriver> {
             .or_insert(item);
     }
 
-    // Fallback scan for any installed indi_*_ccd binaries without an XML entry.
+    // Fallback scan for any installed indi_*<suffix> binaries without an XML entry.
     for bin_dir in ["/usr/bin", "/usr/local/bin"] {
         if let Ok(entries) = std::fs::read_dir(bin_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("indi_") && name.ends_with("_ccd") && entry.path().is_file() {
+                if name.starts_with("indi_") && name.ends_with(bin_suffix) && entry.path().is_file() {
                     if !known_drivers.contains(&name) {
                         let label = name
                             .trim_start_matches("indi_")
-                            .trim_end_matches("_ccd")
+                            .trim_end_matches(bin_suffix)
                             .replace('_', " ")
                             .to_uppercase();
                         seen.entry((name.clone(), label.clone())).or_insert(
@@ -941,6 +963,57 @@ pub async fn list_indi_ccd_devices(
     port: u16,
     guide_camera_name: Option<&str>,
 ) -> Result<Vec<IndiCcdDevice>, String> {
+    let store = probe_indi_devices(host, port).await?;
+    Ok(collect_ccd_devices(&store, guide_camera_name))
+}
+
+/// A mount the INDI server currently exposes.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct IndiMountDevice {
+    pub name: String,
+    pub driver_exec: String,
+    pub connected: bool,
+}
+
+fn is_mount_device(props: &HashMap<String, IndiProp>) -> bool {
+    if props.contains_key("EQUATORIAL_EOD_COORD") {
+        return true;
+    }
+    if let Some(IndiProp { kind: PropKind::Text(t), .. }) = props.get("DRIVER_INFO") {
+        if let Some(iface) = t.get("DRIVER_INTERFACE").and_then(|v| v.trim().parse::<u64>().ok()) {
+            if iface & 0x01 != 0 {
+                return true; // TELESCOPE_INTERFACE
+            }
+        }
+    }
+    false
+}
+
+/// Mounts (telescope interface) on the INDI server at `host:port`.
+pub async fn list_indi_mount_devices(host: &str, port: u16) -> Result<Vec<IndiMountDevice>, String> {
+    let store = probe_indi_devices(host, port).await?;
+    let mut out: Vec<IndiMountDevice> = store
+        .devices
+        .iter()
+        .filter(|(_, props)| is_mount_device(props))
+        .map(|(name, props)| IndiMountDevice {
+            name: name.clone(),
+            driver_exec: match props.get("DRIVER_INFO") {
+                Some(IndiProp { kind: PropKind::Text(t), .. }) => t.get("DRIVER_EXEC").cloned().unwrap_or_default(),
+                _ => String::new(),
+            },
+            connected: match props.get("CONNECTION") {
+                Some(IndiProp { kind: PropKind::Switch { items, .. }, .. }) => items.iter().any(|i| i.name == "CONNECT" && i.on),
+                _ => false,
+            },
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// One `getProperties` round trip: every device and property the server defines.
+async fn probe_indi_devices(host: &str, port: u16) -> Result<IndiDeviceStore, String> {
     let addr = format!("{host}:{port}");
     let stream = TcpStream::connect(&addr)
         .await
@@ -1000,8 +1073,8 @@ pub async fn list_indi_ccd_devices(
         }
     }
 
-    let guard = store.read().await;
-    Ok(collect_ccd_devices(&guard, guide_camera_name))
+    let store = std::mem::take(&mut *store.write().await);
+    Ok(store)
 }
 
 // -----------------------------------------------------------------------------
@@ -1942,7 +2015,20 @@ mod tests {
             return;
         }
 
-        let port: u16 = 17624;
+        // Fail instead of hanging if the simulator stops answering.
+        tokio::time::timeout(Duration::from_secs(120), live_indi_simulator_end_to_end())
+            .await
+            .expect("live INDI simulator test timed out after 120 s");
+    }
+
+    async fn live_indi_simulator_end_to_end() {
+        // A free ephemeral port, not a fixed one: a leftover indiserver from an
+        // interrupted run would otherwise own the port, ours would exit with
+        // "bind: Address already in use", and the test would talk to the stale one.
+        let port: u16 = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("no free TCP port")
+            .port();
         let fifo = PathBuf::from(format!("/tmp/astropi_test_indi_{}.fifo", std::process::id()));
         create_indi_fifo(&fifo).expect("mkfifo failed");
 
@@ -1950,9 +2036,12 @@ mod tests {
             .args(["-p", &port.to_string(), "-f", fifo.to_str().unwrap()])
             .spawn()
             .expect("spawn indiserver failed");
-        let _guard = ChildGuard(child, fifo.clone());
+        let mut guard = ChildGuard(child, fifo.clone());
 
         tokio::time::sleep(Duration::from_millis(500)).await;
+        if let Ok(Some(status)) = guard.0.try_wait() {
+            panic!("indiserver exited at startup on port {port} ({status})");
+        }
 
         fifo_start_driver(&fifo, "indi_simulator_ccd")
             .await

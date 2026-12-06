@@ -88,7 +88,7 @@ sudo install -m 0440 "$TMP_SUDOERS" /etc/sudoers.d/astropi-phd2
 rm -f "$TMP_SUDOERS"
 
 sudo systemctl daemon-reload
-sudo systemctl enable phd2-headless
+sudo systemctl disable phd2-headless || true
 
 PHD2_CONFIG="$USER_HOME/.PHDGuidingV2"
 if [ ! -f "$PHD2_CONFIG" ]; then
@@ -123,11 +123,9 @@ EOF
     sudo chown "$CURRENT_USER:$CURRENT_GROUP" "$PHD2_CONFIG"
 fi
 
-sudo systemctl start phd2-headless || true
-
 echo ""
 echo "================================================"
-echo "  PHD2 headless service installed, enabled & started!"
+echo "  PHD2 headless service installed (on-demand via AstroPI app)!"
 echo ""
 echo "  Equipment settings (V4L2 camera device, pixel size,"
 echo "  guide focal length, and INDI drivers) can now be"

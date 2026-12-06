@@ -3,7 +3,7 @@
 //! Provides functionality to capture an image from the camera and plate solve
 //! it to determine the actual telescope pointing position.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -37,6 +37,10 @@ pub struct SequenceItem {
     pub item_type: SequenceType,
     pub exposure: f64,
     pub count: u32,
+    #[serde(default)]
+    pub auto_exposure: bool,
+    #[serde(default)]
+    pub target_adu_pct: Option<f64>,
 }
 
 #[allow(dead_code)]
@@ -216,6 +220,7 @@ pub async fn capture_and_solve_quick(
 }
 
 /// Create initial guess from RA (hours, minutes, seconds) and Dec (degrees, arcmin, arcsec)
+#[allow(dead_code)]
 pub fn make_initial_guess(
     ra_h: i64,
     ra_m: i64,
@@ -249,6 +254,113 @@ pub struct MeridianFlipConfig {
     pub post_meridian_limit_h: f64,
 }
 
+async fn auto_expose_flat(
+    camera: &AstroCamera,
+    settings: &CaptureSettings,
+    save_dir: &Path,
+    initial_exposure: f64,
+    target_adu_pct: f64,
+    sender: &Sender<String>,
+    is_running: &Arc<AtomicBool>,
+    should_pause: &Arc<AtomicBool>,
+) -> Result<f64, Box<dyn std::error::Error>> {
+    let target_pct = target_adu_pct.clamp(15.0, 80.0);
+    let mut exp = if initial_exposure > 0.0 {
+        initial_exposure.clamp(0.001, 30.0)
+    } else {
+        0.5
+    };
+    let tmp_dir = save_dir.join(".flat_autoexp");
+    std::fs::create_dir_all(&tmp_dir)?;
+
+    let mut last_pct = 0.0;
+    for attempt in 1..=6 {
+        if !is_running.load(Ordering::Relaxed) || should_pause.load(Ordering::Relaxed) {
+            break;
+        }
+        let msg = format!("Auto-exposing flat (try {attempt}/6, {exp:.3}s)...");
+        println!("{msg}");
+        let _ = sender.send(msg);
+
+        let req = CaptureRequest {
+            exposure_seconds: exp,
+            iso: settings.iso,
+            aperture: settings.aperture,
+            gain: settings.gain,
+            offset: settings.offset,
+            binning: settings.binning.max(1),
+            frame_type: FrameType::Flat,
+        };
+        let test_path = camera
+            .take_photo(&req, &tmp_dir, Some(is_running))
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+        let path_for_py = test_path.clone();
+        let measure_res = tokio::task::spawn_blocking(move || -> Result<f64, String> {
+            let script = find_raw_tools();
+            let out = std::process::Command::new("python3")
+                .arg(script.to_str().unwrap_or("scripts/raw_tools.py"))
+                .args(["measure_adu", path_for_py.to_str().unwrap_or_default()])
+                .output()
+                .map_err(|e| format!("measure_adu spawn failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "measure_adu failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+                .map_err(|e| format!("measure_adu JSON error: {e} ({stdout})"))?;
+            parsed["pct"]
+                .as_f64()
+                .ok_or_else(|| format!("measure_adu missing pct: {stdout}"))
+        })
+        .await;
+
+        let _ = std::fs::remove_file(&test_path);
+
+        let pct = match measure_res {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(e.into());
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(format!("measure_adu task panicked: {e}").into());
+            }
+        };
+        last_pct = pct;
+
+        if (pct - target_pct).abs() <= 5.0 {
+            break;
+        }
+
+        let next_exp = if pct >= 95.0 {
+            exp * 0.25
+        } else if pct <= 2.0 {
+            exp * 4.0
+        } else {
+            exp * (target_pct / pct)
+        }
+        .clamp(0.001, 30.0);
+
+        if ((next_exp - exp) / exp).abs() < 0.05 {
+            exp = next_exp;
+            break;
+        }
+        exp = next_exp;
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let done_msg = format!("Flat auto-exposure locked at {exp:.3}s (median {last_pct:.1}%)");
+    println!("{done_msg}");
+    let _ = sender.send(done_msg);
+    Ok(exp)
+}
+
 pub async fn run_sequence(
     camera: &AstroCamera,
     settings: &CaptureSettings,
@@ -272,6 +384,7 @@ pub async fn run_sequence(
     custom_suffix: &str,
     phd2: Option<&Phd2Client>,
     guide_settings: Option<&GuideSettings>,
+    last_solve_rotation: Option<&tokio::sync::RwLock<Option<f64>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Initial message handled by caller to ensure immediate feedback
     // println!("Starting sequence (resuming from {})...", resume_from_idx);
@@ -327,6 +440,21 @@ pub async fn run_sequence(
 
         let exposure: f64 = if matches!(item.item_type, SequenceType::Bias) {
             0.0 // minimal exposure supported by camera lib for bias
+        } else if matches!(item.item_type, SequenceType::Flat)
+            && item.auto_exposure
+            && current_global_idx + item.count > resume_from_idx
+        {
+            auto_expose_flat(
+                camera,
+                settings,
+                &current_save_dir,
+                item.exposure,
+                item.target_adu_pct.unwrap_or(50.0),
+                sender,
+                is_running,
+                should_pause,
+            )
+            .await?
         } else {
             item.exposure
         };
@@ -477,6 +605,7 @@ pub async fn run_sequence(
                         sender,
                         is_running,
                         rc_cfg,
+                        last_solve_rotation,
                     )
                     .await
                     {

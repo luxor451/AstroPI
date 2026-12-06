@@ -2,8 +2,9 @@ use actix_web::{post, web, HttpResponse, Responder};
 use serde::Deserialize;
 use std::sync::atomic::Ordering;
 
+use astro_pi_plate_solving::CoordinateEquatorial;
 use crate::capture_solve::{
-    make_initial_guess, run_sequence, CaptureSettings, MeridianFlipConfig, SequenceItem,
+    run_sequence, CaptureSettings, MeridianFlipConfig, SequenceItem,
 };
 use crate::goto_closed_loop::goto_closed_loop;
 use crate::state::{AppState, SequenceProgress};
@@ -22,6 +23,19 @@ pub struct SequenceGroup {
     pub skip_goto: Option<bool>,
     /// If true, this is a Park-only group (no captures).
     pub park: Option<bool>,
+    /// Optional project folder (e.g. a mosaic) placed between the session
+    /// subfolder and the target folder: `<captures>/<subfolder>/<folder>/<target>/…`.
+    pub folder: Option<String>,
+}
+
+/// Keep a user-supplied folder name to one safe path component.
+fn safe_component(name: &str) -> Option<String> {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    if cleaned.is_empty() { None } else { Some(cleaned) }
 }
 
 #[derive(Deserialize)]
@@ -91,51 +105,8 @@ pub async fn handle_start_sequence(
     let data_clone = data.clone();
     let payload = payload.into_inner();
     let resume_idx = payload.resume_from.unwrap_or(0);
-    let use_closed_loop = payload.closed_loop.unwrap_or(false);
-
-    let parse_hms = |s: &str| -> Option<f64> {
-        let p: Vec<&str> = s.trim().split(':').collect();
-        if p.len() != 3 {
-            return None;
-        }
-        let h: f64 = p[0].parse().ok()?;
-        let m: f64 = p[1].parse().ok()?;
-        let s: f64 = p[2].parse().ok()?;
-        Some(h + m / 60.0 + s / 3600.0)
-    };
-    let parse_dms = |s: &str| -> Option<f64> {
-        let p: Vec<&str> = s.trim().split(':').collect();
-        if p.len() != 3 {
-            return None;
-        }
-        let d: f64 = p[0].parse().ok()?;
-        let m: f64 = p[1].parse().ok()?;
-        let s: f64 = p[2].parse().ok()?;
-        let sign = if d.is_sign_negative() { -1.0 } else { 1.0 }; // catches "-0:30:00"
-        Some(sign * (d.abs() + m / 60.0 + s / 3600.0))
-    };
-    let parse_time_tuple = |s: &str| -> Option<(u8, u8, f64)> {
-        let parts: Vec<&str> = s.trim().split(':').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-        Some((
-            parts[0].parse().ok()?,
-            parts[1].parse().ok()?,
-            parts[2].parse().ok()?,
-        ))
-    };
-    let parse_dec_tuple = |s: &str| -> Option<(i64, i64, f64)> {
-        let parts: Vec<&str> = s.trim().split(':').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-        Some((
-            parts[0].parse().ok()?,
-            parts[1].parse().ok()?,
-            parts[2].parse().ok()?,
-        ))
-    };
+    let use_closed_loop = payload.closed_loop.unwrap_or(*data.closed_loop.lock().await);
+    use crate::routes::mount::{parse_dms, parse_hms};
 
     tokio::spawn(async move {
         {
@@ -191,6 +162,7 @@ pub async fn handle_start_sequence(
                 eprintln!("{}", msg);
                 let _ = data_clone.event_sender.send(msg);
                 progress_tracker.abort();
+                data_clone.is_running.store(false, Ordering::Relaxed);
                 let mut ss = data_clone.sequence_state.lock().await;
                 ss.status = "idle".to_string();
                 return;
@@ -241,19 +213,12 @@ pub async fn handle_start_sequence(
                         group.target
                     ));
 
-                    let ra_parsed = parse_time_tuple(ra_str);
-                    let dec_parsed = parse_dec_tuple(dec_str);
+                    let ra_parsed = parse_hms(ra_str);
+                    let dec_parsed = parse_dms(dec_str);
 
                     match (ra_parsed, dec_parsed) {
-                        (Some(ra), Some(dec)) => {
-                            let target = make_initial_guess(
-                                ra.0 as i64,
-                                ra.1 as i64,
-                                ra.2,
-                                dec.0,
-                                dec.1,
-                                dec.2,
-                            );
+                        (Some(ra_h), Some(dec_deg)) => {
+                            let target = CoordinateEquatorial::from_degrees(ra_h * 15.0, dec_deg);
                             let platesolve_settings = CaptureSettings {
                                 iso,
                                 aperture: None,
@@ -274,6 +239,7 @@ pub async fn handle_start_sequence(
                                     &data_clone.event_sender,
                                     &data_clone.is_running,
                                     &cam_config,
+                                    Some(&data_clone.last_solve_rotation_deg),
                                 )
                                 .await;
                                 if let Err(e) = goto_result {
@@ -356,7 +322,14 @@ pub async fn handle_start_sequence(
                 &group.sequence,
                 &group.target,
                 &payload.date,
-                payload.subfolder.clone(),
+                match (
+                    payload.subfolder.clone().filter(|s| !s.trim().is_empty()),
+                    group.folder.as_deref().and_then(safe_component),
+                ) {
+                    (Some(sub), Some(folder)) => Some(format!("{}/{}", sub, folder)),
+                    (sub, None) => sub,
+                    (None, folder) => folder,
+                },
                 group_resume,
                 &data_clone.event_sender,
                 &data_clone.is_running,
@@ -377,6 +350,7 @@ pub async fn handle_start_sequence(
                 &custom_suffix,
                 Some(&data_clone.phd2),
                 Some(&guide_settings),
+                Some(&data_clone.last_solve_rotation_deg),
             )
             .await
             .map_err(|e| e.to_string());

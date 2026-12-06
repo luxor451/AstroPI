@@ -20,13 +20,14 @@
 //!   "knobs" with `POST /sim/polar_error`, read the truth with `GET /sim/state`.
 //! * `ASTROPI_SIM_SENSOR=<w>x<h>` — simulated sensor in pixels (default `3000x2000`).
 //!   The plate scale follows the focal length and pixel size set in the app.
-//! * `ASTROPI_SIM_ROTATION=<deg>` — camera position angle as the solver reports it
-//!   (default 0; +180° on pier West).
+//! * `ASTROPI_SIM_ROTATION=<deg>` — initial camera rotation about the optical axis
+//!   (default 0), as the solver reports it: position angle of image-up, east of north.
+//!   +180° on pier West. Change it live with `POST /sim/rotation`.
 //! * `ASTROPI_SIM_TIME_SCALE=<f>` — exposure wall-time multiplier (default 1; 0 = instant).
 //! * `ASTROPI_SIM_HIPS=<id>` — HiPS survey (default `CDS/P/DSS2/color`).
-//! * `ASTROPI_SIM_PHD2=<path>` — PHD2 executable (default `phd2`). Sim mode starts
-//!   it with HOME=`<storage>/phd2-home` and its Simulator camera; the backend's
-//!   PHD2 client connects to it on 127.0.0.1:4400 as usual.
+//! * `ASTROPI_SIM_PHD2=<path>` — PHD2 executable (default `phd2`). When started
+//!   on demand from the app, sim mode launches it with HOME=`<storage>/phd2-home`
+//!   and its Simulator camera; the backend's PHD2 client connects on 127.0.0.1:4400.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -36,7 +37,6 @@ use std::time::{Duration, Instant};
 use eqmod_communication::{IndiClient, PierSide};
 
 pub const SIM_MOUNT_DEVICE: &str = "Telescope Simulator";
-const REAL_MOUNT_DEVICE: &str = "EQMod Mount";
 const INDI_PORT: u16 = 7624;
 const SIDEREAL_ARCSEC_PER_S: f64 = 15.041;
 
@@ -57,17 +57,13 @@ pub fn enabled() -> bool {
     *ENABLED
 }
 
-/// INDI device name of the mount the backend drives.
-pub fn mount_device() -> &'static str {
-    if enabled() { SIM_MOUNT_DEVICE } else { REAL_MOUNT_DEVICE }
-}
-
-/// Drivers `indiserver` is started with.
+/// Drivers `indiserver` always starts with, besides the chosen mount and camera
+/// drivers (`mount_config`): the V4L2 guide camera, none in sim mode.
 pub fn indi_drivers() -> &'static [&'static str] {
     if enabled() {
-        &["indi_simulator_telescope"]
+        &[]
     } else {
-        &["indi_eqmod_telescope", "indi_v4l2_ccd"]
+        &["indi_v4l2_ccd"]
     }
 }
 
@@ -139,6 +135,9 @@ pub struct SimState {
     /// az > 0 = axis west of the pole (the app then says "lower" / "move east").
     pub polar_alt_arcmin: f64,
     pub polar_az_arcmin: f64,
+    /// Camera rotation about the optical axis, degrees [0, 360): the position angle
+    /// of image-up east of north that the solver reports on pier East (+180° on West).
+    pub rotation_deg: f64,
     /// Site, mirrored from the app's location (needed for LST and the az knob axis).
     pub latitude: f64,
     pub longitude: f64,
@@ -165,6 +164,7 @@ fn initial_errors(site: (f64, f64)) -> SimState {
         index_dec_arcmin,
         polar_alt_arcmin,
         polar_az_arcmin,
+        rotation_deg: env_f64("ASTROPI_SIM_ROTATION", 0.0).rem_euclid(360.0),
         latitude: site.0,
         longitude: site.1,
     }
@@ -206,6 +206,23 @@ pub fn set_polar_error(alt: Option<f64>, az: Option<f64>, d_alt: Option<f64>, d_
         m.polar_alt_arcmin += d_alt.unwrap_or(0.0);
         m.polar_az_arcmin += d_az.unwrap_or(0.0);
     })
+}
+
+/// Turn the camera in its ring: set the rotation absolutely and/or adjust it by a delta.
+pub fn set_rotation(deg: Option<f64>, d_deg: Option<f64>) -> SimState {
+    update_model(|m| {
+        if let Some(v) = deg.filter(|v| v.is_finite()) {
+            m.rotation_deg = v;
+        }
+        m.rotation_deg = (m.rotation_deg + d_deg.filter(|v| v.is_finite()).unwrap_or(0.0)).rem_euclid(360.0);
+    })
+}
+
+/// Rotation the plate solver should report for a frame taken on `pier`, in (−180, 180].
+fn expected_solver_rotation(m: &SimState, pier: PierSide) -> f64 {
+    let r = m.rotation_deg + if pier == PierSide::West { 180.0 } else { 0.0 };
+    let w = wrap180(r);
+    if w <= -180.0 { 180.0 } else { w }
 }
 
 type V3 = [f64; 3];
@@ -411,25 +428,37 @@ pub fn stop_phd2() {
 
 // ── Truth for the control page ───────────────────────────────────────────────
 
-/// Ask the simulated mount where it thinks it points. A fresh INDI connection
-/// keeps this independent of `AppState`'s locks and survives INDI restarts.
+static SIM_INDI: LazyLock<tokio::sync::Mutex<Option<IndiClient>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+/// Ask the simulated mount where it thinks it points. Reuses a cached INDI
+/// connection independent of `AppState`'s locks and reconnects on INDI restarts.
 async fn read_sim_mount() -> Result<MountView, String> {
-    let client = IndiClient::new("localhost", INDI_PORT, SIM_MOUNT_DEVICE, None)
-        .await
-        .map_err(|e| format!("simulated mount not reachable: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let props = client.list_properties().await;
-        if props.iter().any(|p| p == "EQUATORIAL_EOD_COORD")
-            && props.iter().any(|p| p == "TELESCOPE_PIER_SIDE")
-        {
-            break;
+    let client = {
+        let mut guard = SIM_INDI.lock().await;
+        if let Some(existing) = guard.as_ref().filter(|c| c.is_connected()) {
+            existing.clone()
+        } else {
+            let fresh = IndiClient::new("localhost", INDI_PORT, SIM_MOUNT_DEVICE, None)
+                .await
+                .map_err(|e| format!("simulated mount not reachable: {e}"))?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let props = fresh.list_properties().await;
+                if props.iter().any(|p| p == "EQUATORIAL_EOD_COORD")
+                    && props.iter().any(|p| p == "TELESCOPE_PIER_SIDE")
+                {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    return Err("simulated mount did not report its coordinates (is it connected?)".into());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            *guard = Some(fresh.clone());
+            fresh
         }
-        if Instant::now() > deadline {
-            return Err("simulated mount did not report its coordinates (is it connected?)".into());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    };
     let (ra_h, dec) = client.get_coordinates().await;
     Ok(MountView {
         ra_h,
@@ -465,6 +494,7 @@ pub async fn snapshot() -> serde_json::Value {
                 "ra_deg": t_ra,
                 "dec_deg": t_dec,
                 "offset_from_reported_arcmin": sep,
+                "solver_rotation_deg": expected_solver_rotation(&m, mount.pier),
             });
         }
         Err(e) => v["error"] = e.into(),
@@ -545,8 +575,7 @@ impl SimCamera {
         let optics = OPTICS.lock().map(|o| *o).unwrap_or(Optics { focal_mm: 714.0, pixel_um: 6.0 });
         let scale = 206.265 * optics.pixel_um / optics.focal_mm; // arcsec / px
         let (ra, dec) = true_pointing_j2000(mount.ra_h, mount.dec);
-        let base_rot = env_f64("ASTROPI_SIM_ROTATION", 0.0);
-        let rotation = if mount.pier == PierSide::West { base_rot + 180.0 } else { base_rot };
+        let rotation = expected_solver_rotation(&model(), mount.pier);
         // Not tracking (idle, parked, slewing) → stars trail along RA.
         let trail_px = if mount.status == "TRACKING" {
             0.0
@@ -573,9 +602,9 @@ impl SimCamera {
             "--scale".into(), format!("{scale:.5}"),
             "--width".into(), self.width.to_string(),
             "--height".into(), self.height.to_string(),
-            // hips2fits turns the other way and starts upside down relative to
-            // the solver's position angle; this makes the solver report `rotation`.
-            "--rotation".into(), format!("{:.3}", 180.0 - rotation),
+            // hips2fits uses opposite sign for sky position angle; negating
+            // makes the rendered image and solver report matching `rotation`.
+            "--rotation".into(), format!("{:.3}", -rotation),
             "--exposure".into(), format!("{exposure_seconds}"),
             "--iso".into(), iso.to_string(),
             "--trail-px".into(), format!("{trail_px:.1}"),
@@ -646,7 +675,7 @@ mod tests {
 
     fn site(lat: f64, alt: f64, az: f64) -> SimState {
         SimState { index_ra_arcmin: 0.0, index_dec_arcmin: 0.0, polar_alt_arcmin: alt,
-                   polar_az_arcmin: az, latitude: lat, longitude: 0.0 }
+                   polar_az_arcmin: az, rotation_deg: 0.0, latitude: lat, longitude: 0.0 }
     }
 
     /// The RA axis (mount-frame pole) must land `alt` above and `az` west of the
@@ -680,6 +709,18 @@ mod tests {
         let after = apply_knobs(&m, mount_vector(&m, lst, s_ra_h, s_dec));
         let d = (0..3).map(|i| (before[i] - after[i]).powi(2)).sum::<f64>().sqrt();
         assert!(d.asin().to_degrees() * 3600.0 < 0.01);
+    }
+
+    #[test]
+    fn solver_rotation_wraps_and_flips_on_pier_west() {
+        let mut m = site(43.0, 0.0, 0.0);
+        for &(rot, pier, want) in &[
+            (0.0, PierSide::East, 0.0), (30.0, PierSide::East, 30.0), (200.0, PierSide::East, -160.0),
+            (180.0, PierSide::East, 180.0), (30.0, PierSide::West, -150.0), (0.0, PierSide::West, 180.0),
+        ] {
+            m.rotation_deg = rot;
+            assert_eq!(expected_solver_rotation(&m, pier), want, "rot {rot} pier {pier}");
+        }
     }
 
     #[test]

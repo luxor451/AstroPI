@@ -47,12 +47,21 @@ CHANNEL_GAIN = (0.55, 1.0, 0.70)
 REF_EXPOSURE_ISO = 5.0 * 1600.0
 
 
+# hips2fits gets slow for big cutouts (3000 px can take > 90 s). Fetch at most
+# this many pixels on the long side and upscale locally: same field and pixel
+# scale, slightly softer stars. ASTROPI_SIM_FETCH_MAX=0 fetches full size.
+FETCH_MAX = int(os.environ.get("ASTROPI_SIM_FETCH_MAX", "1200") or 0)
+FETCH_TIMEOUT_S = float(os.environ.get("ASTROPI_SIM_FETCH_TIMEOUT", "120"))
+
+
 def fetch_cutout(ra, dec, width, height, fov_deg, rotation, hips, cache_dir):
     """Return an RGB uint8 array (H, W, 3) from hips2fits, cached on disk."""
+    k = min(1.0, FETCH_MAX / max(width, height)) if FETCH_MAX > 0 else 1.0
+    fw, fh = max(1, round(width * k)), max(1, round(height * k))
     params = {
         "hips": hips,
-        "width": width,
-        "height": height,
+        "width": fw,
+        "height": fh,
         "fov": f"{fov_deg:.6f}",
         "projection": "TAN",
         "coordsys": "icrs",
@@ -68,17 +77,23 @@ def fetch_cutout(ra, dec, width, height, fov_deg, rotation, hips, cache_dir):
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_file = cache_dir / (hashlib.sha1(url.encode()).hexdigest() + ".png")
         if cache_file.exists():
-            return np.array(Image.open(cache_file).convert("RGB")), True
+            return _to_size(Image.open(cache_file).convert("RGB"), width, height), True
 
     req = urllib.request.Request(url, headers={"User-Agent": "AstroPI-sim/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
         data = resp.read()
     img = Image.open(io.BytesIO(data)).convert("RGB")
     if cache_file is not None:
         tmp = cache_file.with_suffix(".tmp")
         tmp.write_bytes(data)
         tmp.replace(cache_file)
-    return np.array(img), False
+    return _to_size(img, width, height), False
+
+
+def _to_size(img, width, height):
+    if img.size != (width, height):
+        img = img.resize((width, height), Image.BICUBIC)
+    return np.array(img)
 
 
 def render_raw(rgb8, exposure, iso, trail_px, rng):

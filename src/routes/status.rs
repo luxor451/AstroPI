@@ -33,6 +33,7 @@ struct StatusResponse {
     guide_rms_total: f64,
     guide_rms_ra: f64,
     guide_rms_dec: f64,
+    last_solve_rotation_deg: Option<f64>,
 }
 
 #[get("/ping")]
@@ -158,6 +159,7 @@ pub async fn handle_status(data: web::Data<AppState>) -> impl Responder {
     };
     let is_running = data.is_running.load(Ordering::Relaxed);
     let phd2_status = data.phd2.status().await;
+    let last_solve_rotation_deg = *data.last_solve_rotation_deg.read().await;
 
     HttpResponse::Ok().json(StatusResponse {
         camera_connected,
@@ -179,6 +181,7 @@ pub async fn handle_status(data: web::Data<AppState>) -> impl Responder {
         guide_rms_total: phd2_status.rms_total_arcsec,
         guide_rms_ra: phd2_status.rms_ra_arcsec,
         guide_rms_dec: phd2_status.rms_dec_arcsec,
+        last_solve_rotation_deg,
     })
 }
 

@@ -1016,7 +1016,8 @@ def _extract_stars_from_raw(image_path: str, max_stars: int = 300,
     # gradients (vignetting, light pollution, sky glow) while leaving stars
     # (point sources) unaffected.  O(n) — fast regardless of kernel size.
     bg_kernel = max(5, min(gray.shape) // 8)
-    background = uniform_filter(gray, size=bg_kernel)
+    clip_hi = float(np.percentile(gray, 99.0))
+    background = uniform_filter(np.minimum(gray, clip_hi), size=bg_kernel)
     gray_sub = np.clip(gray.astype(np.float32) - background, 0.0, None)
 
     # Threshold on the background-subtracted image so the percentile reflects
@@ -1122,13 +1123,15 @@ def _t(label: str, t0: float) -> float:
     return now
 
 
-def _adaptive_extract_stars(image_path: str) -> list:
+def _adaptive_extract_stars(image_path: str, return_pct: bool = False):
     """Extract stars, retrying with a lower threshold if too few are found.
 
     Targets 30–300 stars — enough for a confident match without flooding the
     solver with noise.  Returns a list of (x, y) full-resolution coordinates,
-    brightest first.
+    brightest first (or `(stars, pct)` when `return_pct=True`).
     """
+    pct = 99.5
+    stars = []
     # Try progressively lower percentile thresholds until we have enough stars.
     for pct in (99.5, 99.0, 98.5, 98.0, 97.0):
         stars = _extract_stars_from_raw(image_path, max_stars=300,
@@ -1136,9 +1139,9 @@ def _adaptive_extract_stars(image_path: str) -> list:
         if len(stars) >= 15:
             print(f"  [TIMING] star extraction  ({len(stars)} stars, "
                   f"threshold=p{pct})", file=sys.stderr)
-            return stars
+            return (stars, pct) if return_pct else stars
     # Last resort: return whatever we got from the lowest threshold
-    return stars
+    return (stars, pct) if return_pct else stars
 
 
 def cmd_solve(image_path: str, ra_hint_deg: float, dec_hint_deg: float,
@@ -1159,11 +1162,14 @@ def cmd_solve(image_path: str, ra_hint_deg: float, dec_hint_deg: float,
       2. Blind:  given scale range, no position hint
       3. Blind:  3× scale range, no position hint (slow last resort)
     """
+    import os
     import time
     import astrometry
 
     t_total = time.perf_counter()
-    print(f"  [TIMING] solve started  image={image_path}", file=sys.stderr)
+    total_budget_s = max(3.0, float(os.environ.get("ASTROPI_SOLVE_BUDGET_S", "18.0")))
+    total_deadline = time.monotonic() + total_budget_s
+    print(f"  [TIMING] solve started  image={image_path}  budget={total_budget_s:.1f}s", file=sys.stderr)
 
     if index_cache_dir is None:
         index_cache_dir = Path.home() / '.cache' / 'astrometry'
@@ -1188,7 +1194,7 @@ def cmd_solve(image_path: str, ra_hint_deg: float, dec_hint_deg: float,
 
     t = time.perf_counter()
     try:
-        stars = _adaptive_extract_stars(image_path)
+        stars, used_pct = _adaptive_extract_stars(image_path, return_pct=True)
     except Exception as e:
         print(json.dumps({"success": False, "error": f"Star extraction failed: {e}"}))
         sys.exit(0)
@@ -1227,12 +1233,18 @@ def cmd_solve(image_path: str, ra_hint_deg: float, dec_hint_deg: float,
             position_hint=astrometry.PositionHint(ra_hint_deg, dec_hint_deg,
                                                    search_radius_deg),
             noise=3.0,
+            max_stars=100,
+            max_quads=50_000,
+            timeout_s=6.0,
         ),
         dict(
             label="blind (given scale, no position hint)",
             size_hint=astrometry.SizeHint(pixel_scale_low, pixel_scale_high),
             position_hint=None,
             noise=3.0,
+            max_stars=60,
+            max_quads=15_000,
+            timeout_s=6.0,
         ),
         dict(
             label="blind (3× scale, no position hint)",
@@ -1242,52 +1254,81 @@ def cmd_solve(image_path: str, ra_hint_deg: float, dec_hint_deg: float,
             ),
             position_hint=None,
             noise=3.0,
+            max_stars=50,
+            max_quads=8_000,
+            timeout_s=4.0,
         ),
     ]
 
     solution = None
     attempt_label = ""
 
+    def _run_attempts(solver, star_list, attempt_subset):
+        for attempt in attempt_subset:
+            remaining = total_deadline - time.monotonic()
+            if remaining <= 0.25:
+                print("  [TIMING] time budget exhausted; skipping remaining attempts", file=sys.stderr)
+                return None, ""
+            attempt_deadline = min(total_deadline, time.monotonic() + attempt["timeout_s"])
+            t = time.perf_counter()
+            sol = solver.solve(
+                stars=star_list[:attempt["max_stars"]],
+                size_hint=attempt["size_hint"],
+                position_hint=attempt["position_hint"],
+                solution_parameters=astrometry.SolutionParameters(
+                    positional_noise_pixels=attempt["noise"],
+                    maximum_quads=attempt["max_quads"],
+                    logodds_callback=lambda logodds_list, dl=attempt_deadline: (
+                        astrometry.Action.STOP
+                        if (max(logodds_list) > 40 or time.monotonic() >= dl)
+                        else astrometry.Action.CONTINUE
+                    ),
+                ),
+            )
+            _t(f"attempt '{attempt['label']}'", t)
+
+            if sol.has_match():
+                m = sol.best_match()
+                # Sanity check: solution must be within 35° of the hint
+                # (blind attempt has no constraint — always accept).
+                # Uses great-circle separation — Euclidean (dRA²+dDec²)^½ is
+                # wrong near the poles where RA lines converge.
+                if attempt["position_hint"] is not None:
+                    ra1r  = math.radians(ra_hint_deg)
+                    dec1r = math.radians(dec_hint_deg)
+                    ra2r  = math.radians(m.center_ra_deg)
+                    dec2r = math.radians(m.center_dec_deg)
+                    cos_d = (math.sin(dec1r) * math.sin(dec2r) +
+                             math.cos(dec1r) * math.cos(dec2r) * math.cos(ra2r - ra1r))
+                    dist  = math.degrees(math.acos(max(-1.0, min(1.0, cos_d))))
+                    if dist > 35.0:
+                        print(f"  [TIMING] attempt '{attempt['label']}' rejected "
+                              f"(solution {dist:.1f}° from hint)", file=sys.stderr)
+                        continue
+                return sol, attempt["label"]
+        return None, ""
+
     try:
         with astrometry.Solver(index_files) as solver:
-            for attempt in attempts:
-                t = time.perf_counter()
-                sol = solver.solve(
-                    stars=stars,
-                    size_hint=attempt["size_hint"],
-                    position_hint=attempt["position_hint"],
-                    solution_parameters=astrometry.SolutionParameters(
-                        positional_noise_pixels=attempt["noise"],
-                        logodds_callback=lambda logodds_list: (
-                            astrometry.Action.STOP
-                            if max(logodds_list) > 40
-                            else astrometry.Action.CONTINUE
-                        ),
-                    ),
-                )
-                _t(f"attempt '{attempt['label']}'", t)
-
-                if sol.has_match():
-                    m = sol.best_match()
-                    # Sanity check: solution must be within 35° of the hint
-                    # (blind attempt has no constraint — always accept).
-                    # Uses great-circle separation — Euclidean (dRA²+dDec²)^½ is
-                    # wrong near the poles where RA lines converge.
-                    if attempt["position_hint"] is not None:
-                        ra1r  = math.radians(ra_hint_deg)
-                        dec1r = math.radians(dec_hint_deg)
-                        ra2r  = math.radians(m.center_ra_deg)
-                        dec2r = math.radians(m.center_dec_deg)
-                        cos_d = (math.sin(dec1r) * math.sin(dec2r) +
-                                 math.cos(dec1r) * math.cos(dec2r) * math.cos(ra2r - ra1r))
-                        dist  = math.degrees(math.acos(max(-1.0, min(1.0, cos_d))))
-                        if dist > 35.0:
-                            print(f"  [TIMING] attempt '{attempt['label']}' rejected "
-                                  f"(solution {dist:.1f}° from hint)", file=sys.stderr)
-                            continue
-                    solution = sol
-                    attempt_label = attempt["label"]
-                    break
+            solution, attempt_label = _run_attempts(solver, stars, attempts)
+            if solution is None:
+                for pct in (98.5, 97.0):
+                    if time.monotonic() >= total_deadline - 1.5:
+                        print("  [TIMING] time budget exhausted before fallback extraction", file=sys.stderr)
+                        break
+                    if pct >= used_pct:
+                        continue
+                    fb_stars = _extract_stars_from_raw(
+                        image_path, max_stars=300, threshold_percentile=pct
+                    )[:100]
+                    if len(fb_stars) >= 5:
+                        print(
+                            f"  [TIMING] fallback extraction (p{pct}: {len(fb_stars)} stars)",
+                            file=sys.stderr,
+                        )
+                        solution, attempt_label = _run_attempts(solver, fb_stars, attempts[:1])
+                        if solution is not None:
+                            break
     except Exception as e:
         print(json.dumps({"success": False, "error": f"Solver error: {e}"}))
         sys.exit(0)
@@ -1296,11 +1337,13 @@ def cmd_solve(image_path: str, ra_hint_deg: float, dec_hint_deg: float,
 
     if solution is not None and solution.has_match():
         m = solution.best_match()
-        # Rotation from WCS CD matrix: PA of North from image up, CCW positive
+        # Rotation from WCS CD matrix: PA of image-UP measured East of North (CCW on sky).
+        # Because image y increases downward, moving UP (dx=0, dy=-1) moves
+        # (dEast, dNorth) = (-CD1_2, -CD2_2), so North-up (CD2_2 < 0, CD1_2 = 0) => 0°.
         wf = m.wcs_fields
-        cd21 = (wf.get('CD2_1') or (0.0, None))[0] or 0.0
+        cd12 = (wf.get('CD1_2') or (0.0, None))[0] or 0.0
         cd22 = (wf.get('CD2_2') or (0.0, None))[0] or 0.0
-        rotation_deg = math.degrees(math.atan2(-cd21, cd22)) if (cd21 or cd22) else 0.0
+        rotation_deg = math.degrees(math.atan2(-cd12, -cd22)) if (cd12 or cd22) else 0.0
         # Match.center_ra/dec_deg is the centre of the matched stars' bounding
         # box, not of the frame (75″ off on a test field). Report the WCS
         # evaluated at the image centre instead.
@@ -1388,6 +1431,51 @@ def cmd_tiffhdr(input_path: str):
     print(json.dumps(result))
 
 
+def cmd_measure_adu(image_path: str):
+    """Measure central-50% median ADU and dynamic-range % for Flat auto-exposure."""
+    ext = Path(image_path).suffix.lower()
+    black = 0.0
+    white = 65535.0
+    if ext in ('.fits', '.fit'):
+        arr, hdr = _read_fits(image_path)
+        if arr.ndim == 3:
+            arr = arr[:, :, 1] if arr.shape[2] >= 2 else arr.mean(axis=2)
+        bitpix = int(hdr.get('BITPIX', 16))
+        white = 255.0 if bitpix == 8 else 65535.0
+    elif ext in ('.tif', '.tiff'):
+        arr = _read_tiff_array(image_path)
+        if arr.ndim == 3:
+            arr = arr[:, :, 1]
+        white = 65535.0 if arr.dtype == np.uint16 else 255.0
+    elif ext in ('.jpg', '.jpeg', '.png'):
+        from PIL import Image
+        arr = np.array(Image.open(image_path).convert('L'), dtype=np.float32)
+        white = 255.0
+    else:
+        import rawpy
+        with rawpy.imread(image_path) as raw:
+            arr = raw.raw_image_visible.astype(np.float32)
+            bl = getattr(raw, 'black_level_per_channel', None)
+            if bl is not None and len(bl) > 0:
+                black = float(np.mean(bl))
+            wl = float(getattr(raw, 'white_level', 0) or 0)
+            white = wl if wl > black else 16383.0
+
+    h, w = arr.shape[:2]
+    crop = arr[h // 4 : max(h // 4 + 1, 3 * h // 4), w // 4 : max(w // 4 + 1, 3 * w // 4)].astype(np.float32)
+    median_adu = float(np.median(crop))
+    span = max(white - black, 1.0)
+    pct = max(0.0, min(100.0, 100.0 * (median_adu - black) / span))
+    saturated_pct = 100.0 * float(np.mean(crop >= white * 0.98))
+    print(json.dumps({
+        "median_adu": median_adu,
+        "black_level": black,
+        "white_level": white,
+        "pct": pct,
+        "saturated_pct": saturated_pct,
+    }))
+
+
 if __name__ == '__main__':
     if len(sys.argv) < 2:
         print(__doc__)
@@ -1440,6 +1528,8 @@ if __name__ == '__main__':
         cmd_fitshdr(sys.argv[2])
     elif cmd == 'tiffhdr':
         cmd_tiffhdr(sys.argv[2])
+    elif cmd == 'measure_adu':
+        cmd_measure_adu(sys.argv[2])
     elif cmd == 'solve':
         # solve <image> <ra_deg> <dec_deg> <scale_low> <scale_high> [radius_deg] [cache_dir]
         if len(sys.argv) < 7:

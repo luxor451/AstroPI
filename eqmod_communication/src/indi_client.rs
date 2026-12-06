@@ -53,6 +53,8 @@ pub struct IndiProperty {
     pub timestamp: String,
     // Stores element_name -> value (e.g., "CONNECT" -> "On", "RA" -> "12:00:00")
     pub elements: HashMap<String, String>,
+    /// Element names in the order the driver defined them (slew rates, baud rates).
+    pub order: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -61,9 +63,18 @@ pub struct IndiState {
     pub devices: HashMap<String, HashMap<String, IndiProperty>>,
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// INDI client for communicating with telescope mounts
 #[derive(Clone)]
 pub struct IndiClient {
+    _reader_task: Arc<AbortOnDrop>,
     writer: Arc<Mutex<OwnedWriteHalf>>,
     state: Arc<RwLock<IndiState>>,
     device_name: String,
@@ -94,11 +105,12 @@ impl IndiClient {
         let sender_clone = sender.clone();
         let message_clone = latest_message.clone();
 
-        tokio::spawn(async move {
+        let reader_handle = tokio::spawn(async move {
             Self::reader_loop(reader, state_clone, sender_clone, message_clone).await;
         });
 
         let client = IndiClient {
+            _reader_task: Arc::new(AbortOnDrop(reader_handle)),
             writer: Arc::new(Mutex::new(writer)),
             state,
             device_name: device_name.to_string(),
@@ -110,6 +122,10 @@ impl IndiClient {
         client.send_command("<getProperties version=\"1.7\" />").await?;
         
         Ok(client)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        !self._reader_task.0.is_finished()
     }
 
     pub async fn init_date_pos(&self, latitude: f64, longitude: f64, elevation: f64) -> Result<()> {
@@ -218,8 +234,7 @@ impl IndiClient {
              
              if !message.is_empty() {
                  let log_msg = format!("INDI Message [{}]: {}", device, message);
-                 println!("{}", log_msg);
-                 
+
                  // Store latest message
                  {
                      let mut msg_lock = latest_message.lock().await;
@@ -227,6 +242,7 @@ impl IndiClient {
                  }
 
                  if let Some(s) = sender {
+                     println!("{}", log_msg);
                      let _ = s.send(log_msg);
                  }
              }
@@ -244,9 +260,11 @@ impl IndiClient {
             let timestamp = root.attribute("timestamp").unwrap_or("").to_string();
 
             let mut elements = HashMap::new();
+            let mut order = Vec::new();
             for child in root.children() {
                 if child.is_element() {
                      let elem_name = child.attribute("name").unwrap_or("").to_string();
+                     order.push(elem_name.clone());
                      if let Some(text) = child.text() {
                         elements.insert(elem_name, text.trim().to_string());
                      }
@@ -262,19 +280,32 @@ impl IndiClient {
             // Just overwrite for now
             let mut state_lock = state.write().await;
             let device_map = state_lock.devices.entry(device.clone()).or_default();
-            
-            // If the property already exists, merge elements because sometimes updates only contain changed elements? 
-            // Actually INDI standard says setVector contains all elements usually, but let's be safe.
-            // For now, full replace is fine as we construct `elements` fully from the XML.
-            
+
+            // A def* vector defines the property; a set* vector may carry only the
+            // elements that changed, so merge it into the definition.
+            if !tag_name.starts_with("def") {
+                if let Some(existing) = device_map.get_mut(&name) {
+                    for elem in &order {
+                        if !existing.order.contains(elem) {
+                            existing.order.push(elem.clone());
+                        }
+                    }
+                    existing.elements.extend(elements);
+                    existing.state = prop_state;
+                    existing.timestamp = timestamp;
+                    return Ok(());
+                }
+            }
+
             let property = IndiProperty {
                 name: name.clone(),
                 device,
                 state: prop_state,
                 timestamp,
                 elements,
+                order,
             };
-            
+
             device_map.insert(name, property);
         } else {
             // For now, ignore other message types (e.g., <defTextVector>, <message>, etc.)
@@ -418,6 +449,11 @@ impl IndiClient {
         Ok(())
     }
 
+    /// Send the current UTC time to the mount.
+    pub async fn set_time_now(&self) -> Result<()> {
+        self.set_time(&Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string()).await
+    }
+
     /// Set UTC time and date for the mount
     pub async fn set_time(&self, utc_datetime: &str) -> Result<()> {      
         self.send_command(&format!(
@@ -491,6 +527,21 @@ impl IndiClient {
         Ok(())
     }
 
+    /// Clear any INDI alignment subsystem points (e.g. `Telescope Simulator`), if present.
+    pub async fn clear_alignment(&self) -> Result<()> {
+        let props = self.list_properties().await;
+        if !props.iter().any(|p| p == "ALIGNMENT_POINTSET_ACTION") {
+            return Ok(());
+        }
+        self.send_switch("ALIGNMENT_POINTSET_ACTION", &[("CLEAR", true)]).await?;
+        sleep(Duration::from_millis(100)).await;
+        if props.iter().any(|p| p == "ALIGNMENT_POINTSET_COMMIT") {
+            self.send_switch("ALIGNMENT_POINTSET_COMMIT", &[("ALIGNMENT_POINTSET_COMMIT", true)]).await?;
+            sleep(Duration::from_millis(200)).await;
+        }
+        Ok(())
+    }
+
     /// List all property names currently defined for this device.
     /// Useful for debugging which properties the INDI driver has exposed.
     pub async fn list_properties(&self) -> Vec<String> {
@@ -544,17 +595,121 @@ impl IndiClient {
 
     /// Set the slew rate for manual motion.
     ///
-    /// EQMod exposes a `TELESCOPE_SLEW_RATE` switch with labels `1x` … `9x`.
-    /// `rate_index` is 0-based (0 = 1x, 1 = 2x, … , 8 = 9x).
+    /// `rate_index` is 0-based on a 9-step scale (0 = slowest, 8 = fastest).
+    /// Drivers name and count their `TELESCOPE_SLEW_RATE` steps differently
+    /// (EQMod `1x`…`9x`, the simulator `1x`…`4x`, LX200 `SLEW_GUIDE`…`SLEW_MAX`),
+    /// so the index is mapped onto the steps the driver defined, in its order.
     pub async fn set_slew_rate(&self, rate_index: u8) -> Result<()> {
-        let labels = ["1x", "2x", "3x", "4x", "5x", "6x", "7x", "8x", "9x"];
-        let idx = (rate_index as usize).min(labels.len() - 1);
-        let switches: Vec<(&str, bool)> = labels
+        let names = self.element_names("TELESCOPE_SLEW_RATE").await;
+        if names.is_empty() {
+            return Err(IndiError::Device(format!(
+                "'{}' has no TELESCOPE_SLEW_RATE property", self.device_name
+            )));
+        }
+        let idx = slew_rate_step(rate_index, names.len());
+        let switches: Vec<(&str, bool)> = names
             .iter()
             .enumerate()
-            .map(|(i, &lbl)| (lbl, i == idx))
+            .map(|(i, n)| (n.as_str(), i == idx))
             .collect();
         self.send_switch("TELESCOPE_SLEW_RATE", &switches).await
+    }
+
+    /// Element names of one of this device's properties, in definition order.
+    pub async fn element_names(&self, property: &str) -> Vec<String> {
+        let state = self.state.read().await;
+        state.devices.get(&self.device_name)
+            .and_then(|p| p.get(property))
+            .map(|p| p.order.clone())
+            .unwrap_or_default()
+    }
+
+    /// True once the driver has defined `property` on this device.
+    pub async fn has_property(&self, property: &str) -> bool {
+        let state = self.state.read().await;
+        state.devices.get(&self.device_name)
+            .map(|p| p.contains_key(property))
+            .unwrap_or(false)
+    }
+
+    /// INDI device name this client drives.
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    /// Whether the driver can pin the pier side of the next GoTo (`TARGETPIERSIDE`,
+    /// EQMod only). Without it the driver picks the side from the target's hour angle.
+    pub async fn supports_target_pier_side(&self) -> bool {
+        self.has_property("TARGETPIERSIDE").await
+    }
+
+    /// Point the driver at its port before connecting. Every field is optional:
+    /// an empty or zero value keeps the driver's own (saved) setting.
+    ///
+    /// * `mode` — `"serial"` or `"tcp"` (`CONNECTION_MODE`)
+    /// * `port` — serial device, e.g. `/dev/ttyUSB0` (`DEVICE_PORT`)
+    /// * `baud` — e.g. 9600, 115200 (`DEVICE_BAUD_RATE`)
+    /// * `address` — host and port for network mounts (`DEVICE_ADDRESS`)
+    pub async fn configure_connection(
+        &self,
+        mode: &str,
+        port: &str,
+        baud: u32,
+        address: Option<(&str, u16)>,
+    ) -> Result<()> {
+        // Drivers define their connection properties shortly after the device appears.
+        let _ = self.wait_for_property("CONNECTION", Duration::from_secs(5)).await;
+        sleep(Duration::from_millis(300)).await;
+
+        let mode = mode.trim().to_ascii_lowercase();
+        let modes = self.element_names("CONNECTION_MODE").await;
+        let wanted = match mode.as_str() {
+            "serial" => Some("CONNECTION_SERIAL"),
+            "tcp" | "network" => Some("CONNECTION_TCP"),
+            _ => None,
+        };
+        if let Some(w) = wanted {
+            if modes.iter().any(|m| m == w) {
+                let switches: Vec<(&str, bool)> = modes.iter().map(|m| (m.as_str(), m == w)).collect();
+                self.send_switch("CONNECTION_MODE", &switches).await?;
+                // The driver redefines DEVICE_PORT / DEVICE_ADDRESS after a mode change.
+                sleep(Duration::from_millis(500)).await;
+            } else if !modes.is_empty() {
+                return Err(IndiError::Device(format!(
+                    "'{}' does not offer a {} connection", self.device_name, mode
+                )));
+            }
+        }
+
+        let use_tcp = wanted == Some("CONNECTION_TCP");
+        if !use_tcp && !port.trim().is_empty() {
+            if !self.has_property("DEVICE_PORT").await {
+                return Err(IndiError::Device(format!(
+                    "'{}' has no serial port setting (DEVICE_PORT)", self.device_name
+                )));
+            }
+            self.send_text("DEVICE_PORT", &[("PORT", port.trim())]).await?;
+        }
+        if !use_tcp && baud > 0 {
+            let rates = self.element_names("DEVICE_BAUD_RATE").await;
+            let b = baud.to_string();
+            if rates.iter().any(|r| *r == b) {
+                let switches: Vec<(&str, bool)> = rates.iter().map(|r| (r.as_str(), *r == b)).collect();
+                self.send_switch("DEVICE_BAUD_RATE", &switches).await?;
+            } else if !rates.is_empty() {
+                return Err(IndiError::Device(format!(
+                    "'{}' does not support {} baud (it offers {})", self.device_name, baud, rates.join(", ")
+                )));
+            }
+        }
+        if use_tcp {
+            if let Some((host, p)) = address.filter(|(h, _)| !h.trim().is_empty()) {
+                let p = p.to_string();
+                self.send_text("DEVICE_ADDRESS", &[("ADDRESS", host.trim()), ("PORT", p.as_str())]).await?;
+            }
+        }
+        sleep(Duration::from_millis(200)).await;
+        Ok(())
     }
 
     // =================================================================
@@ -721,6 +876,10 @@ impl IndiClient {
     /// AUTO / PIER_WEST / PIER_EAST). `TELESCOPE_PIER_SIDE` is read-only in INDI, so
     /// writing it is silently ignored. `None` restores AUTO.
     async fn set_target_pier_side(&self, side: Option<PierSide>) -> Result<()> {
+        if !self.supports_target_pier_side().await {
+            // Not EQMod: nothing to pin; the driver picks the side itself.
+            return Ok(());
+        }
         let (auto, west, east) = match side {
             Some(PierSide::West) => (false, true, false),
             Some(PierSide::East) => (false, false, true),
@@ -749,7 +908,19 @@ impl IndiClient {
     ) -> Result<()> {
         let before = self.get_pier_side().await;
         if before != PierSide::Unknown {
-            self.set_target_pier_side(Some(before)).await?;
+            if self.supports_target_pier_side().await {
+                self.set_target_pier_side(Some(before)).await?;
+            } else if let Some(predicted) = self.predicted_pier_side(ra).await {
+                // The driver will choose the side from the target's hour angle.
+                // Refuse before anything moves rather than detect the flip afterwards.
+                if predicted != before {
+                    return Err(IndiError::Command(format!(
+                        "this slew would flip the mount to the other pier side ({} → {}), \
+                         and '{}' cannot pin the pier side. Rotate the other way.",
+                        before, predicted, self.device_name
+                    )));
+                }
+            }
         }
         let goto_res = self.goto(ra, dec, is_running).await;
         let after = self.get_pier_side().await;
@@ -763,6 +934,23 @@ impl IndiClient {
             )));
         }
         Ok(())
+    }
+
+    /// Pier side a German mount picks for a target when the driver chooses
+    /// itself: east of the meridian (HA < 0) the tube sits west of the pier.
+    /// Needs the site longitude the driver holds (`GEOGRAPHIC_COORD`).
+    async fn predicted_pier_side(&self, target_ra_h: f64) -> Option<PierSide> {
+        let lon = {
+            let state = self.state.read().await;
+            state.devices.get(&self.device_name)
+                .and_then(|p| p.get("GEOGRAPHIC_COORD"))
+                .and_then(|p| p.elements.get("LONG"))
+                .and_then(|v| v.parse::<f64>().ok())?
+        };
+        let mut ha = Self::local_sidereal_time(lon) - target_ra_h;
+        if ha < -12.0 { ha += 24.0; }
+        if ha > 12.0 { ha -= 24.0; }
+        Some(if ha < 0.0 { PierSide::West } else { PierSide::East })
     }
 
     // --------- internal helpers ---------
@@ -917,8 +1105,7 @@ impl IndiClient {
     /// `TELESCOPE_MOTION_WE`) are defined asynchronously by the driver after
     /// connection.  Sending a `newSwitchVector` before the corresponding
     /// `defSwitchVector` arrives causes a "Property … is not defined" error.
-    #[allow(dead_code)]
-    async fn wait_for_property(&self, property: &str, timeout: Duration) -> Result<()> {
+    pub async fn wait_for_property(&self, property: &str, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
             {
@@ -951,6 +1138,16 @@ impl IndiClient {
         self.send_command(&xml).await
     }
 
+    /// Send a text vector command
+    async fn send_text(&self, name: &str, texts: &[(&str, &str)]) -> Result<()> {
+        let mut xml = format!("<newTextVector device=\"{}\" name=\"{}\">\n", xml_escape(&self.device_name), name);
+        for (text_name, value) in texts {
+            xml.push_str(&format!("  <oneText name=\"{}\">{}</oneText>\n", text_name, xml_escape(value)));
+        }
+        xml.push_str("</newTextVector>\n");
+        self.send_command(&xml).await
+    }
+
     /// Send a number vector command
     async fn send_numbers(&self, name: &str, numbers: &[(&str, f64)]) -> Result<()> {
         let mut xml = format!("<newNumberVector device=\"{}\" name=\"{}\">\n", self.device_name, name);
@@ -970,5 +1167,36 @@ impl IndiClient {
         writer.flush().await
             .map_err(|e| IndiError::Communication(format!("Failed to flush command: {}", e)))?;
         Ok(())
+    }
+}
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Map a 0-based index on a 9-step scale onto one of `steps` driver steps,
+/// keeping the slowest and the fastest at the ends.
+fn slew_rate_step(rate_index: u8, steps: usize) -> usize {
+    if steps <= 1 {
+        return 0;
+    }
+    let r = (rate_index.min(8)) as f64 / 8.0;
+    ((r * (steps - 1) as f64).round() as usize).min(steps - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slew_rate_step;
+
+    #[test]
+    fn slew_rate_maps_onto_driver_steps() {
+        // EQMod: 9 steps, identity.
+        for i in 0..9u8 { assert_eq!(slew_rate_step(i, 9), i as usize); }
+        // Simulator: 4 steps.
+        assert_eq!(slew_rate_step(0, 4), 0);
+        assert_eq!(slew_rate_step(8, 4), 3);
+        assert_eq!(slew_rate_step(4, 4), 2);
+        // Out of range stays at the fastest.
+        assert_eq!(slew_rate_step(20, 4), 3);
+        assert_eq!(slew_rate_step(3, 1), 0);
     }
 }

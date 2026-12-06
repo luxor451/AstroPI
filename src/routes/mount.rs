@@ -1,9 +1,15 @@
-use actix_web::{post, web, HttpResponse, Responder};
-use serde::Deserialize;
+use actix_web::{get, post, web, HttpResponse, Responder};
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
-use crate::capture_solve::{make_initial_guess, CaptureSettings};
-use crate::goto_closed_loop::{goto_closed_loop, init_eqmod_disconnect, init_eqmod_goto};
+use astro_pi_plate_solving::CoordinateEquatorial;
+use crate::capture_solve::CaptureSettings;
+use crate::goto_closed_loop::{disconnect_mount, goto_closed_loop};
+use crate::indi_camera::{
+    discover_indi_mount_drivers, fifo_start_driver, fifo_stop_driver_unchecked, list_indi_mount_devices,
+    validate_driver_name,
+};
+use crate::mount_config::{self, connect_mount, MountSettings, SerialPort};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -31,6 +37,54 @@ pub struct MeridianFlipPayload {
     pub dec: String,
 }
 
+pub(crate) fn parse_hms(s: &str) -> Option<f64> {
+    let p: Vec<&str> = s.trim().split(':').collect();
+    if p.len() != 3 {
+        return None;
+    }
+    let h: f64 = p[0].trim().parse().ok()?;
+    let m: f64 = p[1].trim().parse().ok()?;
+    let s_val: f64 = p[2].trim().parse().ok()?;
+    if !h.is_finite() || !m.is_finite() || !s_val.is_finite() {
+        return None;
+    }
+    if h < 0.0 || m < 0.0 || m >= 60.0 || s_val < 0.0 || s_val >= 60.0 || p[0].trim().starts_with('-') {
+        return None;
+    }
+    let hours = h + m / 60.0 + s_val / 3600.0;
+    if !(0.0..=24.0).contains(&hours) {
+        return None;
+    }
+    Some(hours)
+}
+
+pub(crate) fn parse_dms(s: &str) -> Option<f64> {
+    let p: Vec<&str> = s.trim().split(':').collect();
+    if p.len() != 3 {
+        return None;
+    }
+    let d_str = p[0].trim();
+    let d: f64 = d_str.parse().ok()?;
+    let m: f64 = p[1].trim().parse().ok()?;
+    let s_val: f64 = p[2].trim().parse().ok()?;
+    if !d.is_finite() || !m.is_finite() || !s_val.is_finite() {
+        return None;
+    }
+    if m < 0.0 || m >= 60.0 || s_val < 0.0 || s_val >= 60.0 {
+        return None;
+    }
+    let sign = if d_str.starts_with('-') || d.is_sign_negative() {
+        -1.0
+    } else {
+        1.0
+    };
+    let deg = sign * (d.abs() + m / 60.0 + s_val / 3600.0);
+    if !(-90.0..=90.0).contains(&deg) {
+        return None;
+    }
+    Some(deg)
+}
+
 #[post("/goto")]
 pub async fn handle_goto(
     payload: web::Json<GoToPayload>,
@@ -45,56 +99,32 @@ pub async fn handle_goto(
         payload.ra, payload.dec
     ));
 
-    data.is_running.store(true, Ordering::Relaxed);
+    let ra_h = match parse_hms(&payload.ra) {
+        Some(v) => v,
+        None => return HttpResponse::BadRequest().body("Invalid RA format. Expected HH:MM:SS"),
+    };
+    let dec_deg = match parse_dms(&payload.dec) {
+        Some(v) => v,
+        None => return HttpResponse::BadRequest().body("Invalid DEC format. Expected DD:MM:SS"),
+    };
 
     let client = {
         let client_opt = data.indi_client.read().await;
         match client_opt.as_ref() {
             Some(c) => c.clone(),
             None => {
-                data.is_running.store(false, Ordering::Relaxed);
-                return HttpResponse::InternalServerError().body("EQMod not connected");
+                return HttpResponse::InternalServerError().body("Mount not connected");
             }
         }
     };
+
+    data.is_running.store(true, Ordering::Relaxed);
 
     let camera_opt = data.camera.lock().await;
     let camera = camera_opt.as_ref();
     if camera.is_none() {
         println!("Camera not connected. Proceeding without camera.");
     }
-
-    let parse_time = |s: &str| -> Option<(u8, u8, f64)> {
-        let parts: Vec<&str> = s.trim().split(':').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-        Some((
-            parts[0].parse().ok()?,
-            parts[1].parse().ok()?,
-            parts[2].parse().ok()?,
-        ))
-    };
-
-    let parse_dec = |s: &str| -> Option<(i64, i64, f64)> {
-        let parts: Vec<&str> = s.trim().split(':').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-        let d = parts[0].parse().ok()?;
-        let m = parts[1].parse().ok()?;
-        let s_val = parts[2].parse().ok()?;
-        Some((d, m, s_val))
-    };
-
-    let ra = match parse_time(&payload.ra) {
-        Some(v) => v,
-        None => return HttpResponse::BadRequest().body("Invalid RA format. Expected HH:MM:SS"),
-    };
-    let dec = match parse_dec(&payload.dec) {
-        Some(v) => v,
-        None => return HttpResponse::BadRequest().body("Invalid DEC format. Expected DD:MM:SS"),
-    };
 
     let settings = data.camera_settings.lock().await;
     let platesolve_settings = CaptureSettings {
@@ -109,8 +139,8 @@ pub async fn handle_goto(
     let cam_config = settings.to_camera_config();
     drop(settings);
 
-    let target = make_initial_guess(ra.0 as i64, ra.1 as i64, ra.2, dec.0, dec.1, dec.2);
-    let use_closed_loop = payload.closed_loop.unwrap_or(false);
+    let target = CoordinateEquatorial::from_degrees(ra_h * 15.0, dec_deg);
+    let use_closed_loop = payload.closed_loop.unwrap_or(*data.closed_loop.lock().await);
 
     let _ = data.phd2.stop_if_active(&data.event_sender).await;
 
@@ -123,6 +153,7 @@ pub async fn handle_goto(
         &data.event_sender,
         &data.is_running,
         &cam_config,
+        Some(&data.last_solve_rotation_deg),
     )
     .await;
 
@@ -149,7 +180,7 @@ pub async fn handle_manual_move(
     let client_opt = data.indi_client.read().await;
     let client = match client_opt.as_ref() {
         Some(c) => c,
-        None => return HttpResponse::InternalServerError().body("EQMod not connected"),
+        None => return HttpResponse::InternalServerError().body("Mount not connected"),
     };
 
     if start {
@@ -223,7 +254,7 @@ pub async fn handle_park(data: web::Data<AppState>) -> impl Responder {
             let _ = data.event_sender.send("Park command sent.".to_string());
         }
     } else {
-        return HttpResponse::InternalServerError().body("EQMod not connected");
+        return HttpResponse::InternalServerError().body("Mount not connected");
     }
 
     HttpResponse::Ok().body("Park signal sent")
@@ -247,7 +278,7 @@ pub async fn handle_unpark(data: web::Data<AppState>) -> impl Responder {
             let _ = data.event_sender.send("Unpark command sent.".to_string());
         }
     } else {
-        return HttpResponse::InternalServerError().body("EQMod not connected");
+        return HttpResponse::InternalServerError().body("Mount not connected");
     }
 
     HttpResponse::Ok().body("Unpark signal sent")
@@ -263,28 +294,6 @@ pub async fn handle_meridian_flip(
         .event_sender
         .send("Received Force Meridian Flip request".to_string());
 
-    let parse_hms = |s: &str| -> Option<f64> {
-        let p: Vec<&str> = s.trim().split(':').collect();
-        if p.len() != 3 {
-            return None;
-        }
-        let h: f64 = p[0].parse().ok()?;
-        let m: f64 = p[1].parse().ok()?;
-        let s: f64 = p[2].parse().ok()?;
-        Some(h + m / 60.0 + s / 3600.0)
-    };
-    let parse_dms = |s: &str| -> Option<f64> {
-        let p: Vec<&str> = s.trim().split(':').collect();
-        if p.len() != 3 {
-            return None;
-        }
-        let d: f64 = p[0].parse().ok()?;
-        let m: f64 = p[1].parse().ok()?;
-        let s: f64 = p[2].parse().ok()?;
-        let sign = if d.is_sign_negative() { -1.0 } else { 1.0 }; // catches "-0:30:00"
-        Some(sign * (d.abs() + m / 60.0 + s / 3600.0))
-    };
-
     let ra_h = match parse_hms(&payload.ra) {
         Some(v) => v,
         None => return HttpResponse::BadRequest().body("Invalid RA format. Expected HH:MM:SS"),
@@ -297,7 +306,7 @@ pub async fn handle_meridian_flip(
     let client_opt = data.indi_client.read().await;
     let client = match client_opt.as_ref() {
         Some(c) => c,
-        None => return HttpResponse::InternalServerError().body("EQMod not connected"),
+        None => return HttpResponse::InternalServerError().body("Mount not connected"),
     };
 
     let _ = data.phd2.stop_if_active(&data.event_sender).await;
@@ -332,14 +341,14 @@ pub async fn handle_disconnect(data: web::Data<AppState>) -> impl Responder {
 
     let mut client_opt = data.indi_client.write().await;
     if let Some(client) = client_opt.take() {
-        if let Err(e) = init_eqmod_disconnect(&client).await {
-            eprintln!("Error disconnecting EQMod: {}", e);
+        if let Err(e) = disconnect_mount(&client).await {
+            eprintln!("Error disconnecting the mount: {}", e);
         } else {
-            println!("EQMod disconnected.");
-            let _ = data.event_sender.send("EQMod disconnected.".to_string());
+            println!("Mount disconnected.");
+            let _ = data.event_sender.send("Mount disconnected.".to_string());
         }
     } else {
-        println!("EQMod not connected.");
+        println!("Mount not connected.");
     }
 
     let mut camera_opt = data.camera.lock().await;
@@ -395,11 +404,10 @@ pub async fn handle_restart_indi(data: web::Data<AppState>) -> impl Responder {
         .event_sender
         .send("Starting new INDI server...".to_string());
     let active_driver = data.active_indi_camera_driver.lock().await.clone();
-    match crate::indi_camera::spawn_indiserver(
-        &data.indi_fifo_path,
-        7624,
-        active_driver.as_deref(),
-    ) {
+    let mount_driver = data.mount_settings.read().await.indi_driver.clone();
+    let mut extra_drivers = vec![mount_driver.as_str()];
+    extra_drivers.extend(active_driver.as_deref());
+    match crate::indi_camera::spawn_indiserver(&data.indi_fifo_path, 7624, &extra_drivers) {
         Ok(child) => {
             let pid = child.id();
             *process_guard = Some(child);
@@ -427,27 +435,29 @@ pub async fn handle_restart_indi(data: web::Data<AppState>) -> impl Responder {
 
     let _ = data
         .event_sender
-        .send("Reconnecting EQMod client...".to_string());
+        .send("Reconnecting the mount...".to_string());
     let mut client_opt = data.indi_client.write().await;
 
     if let Some(client) = client_opt.take() {
         drop(client);
     }
 
+    let location = site(&data).await;
     let mut retry_count = 0;
     while retry_count < 3 {
-        match init_eqmod_goto(0.0, 0.0, 0.0, data.event_sender.clone()).await {
+        let mut settings = data.mount_settings.read().await.clone();
+        match connect_mount(&mut settings, location, data.event_sender.clone()).await {
             Ok(c) => {
-                println!("EQMod reconnected successfully.");
-                let _ = data
-                    .event_sender
-                    .send("EQMod reconnected successfully.".to_string());
+                let msg = format!("Mount reconnected ({}).", c.device_name());
+                println!("{msg}");
+                let _ = data.event_sender.send(msg);
                 *client_opt = Some(c);
-                return HttpResponse::Ok().body("INDI server restarted and EQMod reconnected.");
+                *data.mount_settings.write().await = settings;
+                return HttpResponse::Ok().body("INDI server restarted and the mount reconnected.");
             }
             Err(e) => {
                 let msg = format!(
-                    "Failed to reconnect to EQMod (attempt {}): {}",
+                    "Failed to reconnect the mount (attempt {}): {}",
                     retry_count + 1,
                     e
                 );
@@ -461,7 +471,187 @@ pub async fn handle_restart_indi(data: web::Data<AppState>) -> impl Responder {
 
     let _ = data
         .event_sender
-        .send("Failed to reconnect to EQMod after multiple attempts.".to_string());
+        .send("Failed to reconnect the mount after multiple attempts.".to_string());
     HttpResponse::InternalServerError()
-        .body("INDI restarted but EQMod reconnect failed after multiple attempts.")
+        .body("INDI restarted but the mount did not reconnect after multiple attempts.")
+}
+
+/// Site the app last sent, as (lat, lon, elevation); (0, 0, 0) until then.
+async fn site(data: &web::Data<AppState>) -> (f64, f64, f64) {
+    let l = data.location.lock().await;
+    (l.latitude, l.longitude, l.elevation)
+}
+
+// ── Mount driver selection (any INDI telescope driver) ──────────────────────
+
+#[derive(Serialize)]
+struct MountConfigResponse {
+    settings: MountSettings,
+    connected: bool,
+    /// INDI device of the connected mount.
+    device: Option<String>,
+    serial_ports: Vec<SerialPort>,
+    /// Whether the driver can pin the pier side (EQMod). Without it, meridian
+    /// flips and polar-alignment rotations rely on the driver's own choice.
+    pier_side_control: Option<bool>,
+    /// Mount device in PHD2's equipment profile (null in sim mode).
+    phd2_mount: Option<String>,
+}
+
+/// GET /mount/config — chosen driver, port and connection state.
+#[get("/mount/config")]
+pub async fn get_mount_config(data: web::Data<AppState>) -> impl Responder {
+    let settings = data.mount_settings.read().await.clone();
+    let (connected, device, pier_side_control) = {
+        let guard = data.indi_client.read().await;
+        match guard.as_ref() {
+            Some(c) => (true, Some(c.device_name().to_string()), Some(c.supports_target_pier_side().await)),
+            None => (false, None, None),
+        }
+    };
+    let serial_ports = tokio::task::spawn_blocking(mount_config::list_serial_ports).await.unwrap_or_default();
+    let phd2_mount = if crate::sim::enabled() {
+        None
+    } else {
+        tokio::task::spawn_blocking(|| crate::phd2_config::read_phd2_profile().indi_mount).await.ok()
+    };
+    HttpResponse::Ok().json(MountConfigResponse { settings, connected, device, serial_ports, pier_side_control, phd2_mount })
+}
+
+/// GET /mount/drivers — installed INDI telescope drivers.
+#[get("/mount/drivers")]
+pub async fn list_mount_drivers() -> impl Responder {
+    match tokio::task::spawn_blocking(discover_indi_mount_drivers).await {
+        Ok(list) => HttpResponse::Ok().json(list),
+        Err(e) => HttpResponse::InternalServerError().body(format!("Failed to list mount drivers: {e}")),
+    }
+}
+
+/// GET /mount/indi_devices — mounts the local INDI server exposes right now.
+#[get("/mount/indi_devices")]
+pub async fn list_mount_devices() -> impl Responder {
+    match list_indi_mount_devices("localhost", mount_config::INDI_PORT).await {
+        Ok(list) => HttpResponse::Ok().json(list),
+        Err(e) => HttpResponse::ServiceUnavailable().body(e),
+    }
+}
+
+/// POST /mount/connect — load the chosen driver (swapping out the previous
+/// one), point it at its port and connect. The choice is saved even when the
+/// connection fails, so the next start or "Restart INDI" uses it.
+#[post("/mount/connect")]
+pub async fn handle_mount_connect(
+    payload: web::Json<MountSettings>,
+    data: web::Data<AppState>,
+) -> impl Responder {
+    let mut wanted = payload.into_inner();
+    wanted.indi_driver = wanted.indi_driver.trim().to_string();
+    wanted.indi_device = wanted.indi_device.trim().to_string();
+    if let Err(e) = validate_driver_name(&wanted.indi_driver) {
+        return HttpResponse::BadRequest().body(e);
+    }
+    if data.is_running.load(Ordering::Relaxed) {
+        return HttpResponse::Conflict().body("A slew or a sequence is running. Stop it first.");
+    }
+
+    // Hold the client slot for the whole swap so no command reaches a half-loaded driver.
+    let mut client_slot = data.indi_client.write().await;
+    if let Some(old) = client_slot.take() {
+        let _ = disconnect_mount(&old).await;
+    }
+
+    let previous = data.mount_settings.read().await.indi_driver.clone();
+    if previous != wanted.indi_driver {
+        let camera_driver = data.active_indi_camera_driver.lock().await.clone();
+        if !previous.is_empty() && camera_driver.as_deref() != Some(previous.as_str()) {
+            let _ = fifo_stop_driver_unchecked(&data.indi_fifo_path, &previous).await;
+        }
+        if let Err(e) = fifo_start_driver(&data.indi_fifo_path, &wanted.indi_driver).await {
+            return HttpResponse::InternalServerError().body(format!("Could not load {}: {e}", wanted.indi_driver));
+        }
+        mount_config::set_active_mount_driver(&wanted.indi_driver);
+        let _ = data.event_sender.send(format!("Loaded mount driver {}.", wanted.indi_driver));
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    }
+
+    let location = site(&data).await;
+    let result = connect_mount(&mut wanted, location, data.event_sender.clone()).await;
+    mount_config::save_mount_config(&wanted);
+    *data.mount_settings.write().await = wanted;
+    match result {
+        Ok(client) => {
+            let msg = format!("Mount connected ({}).", client.device_name());
+            println!("{msg}");
+            let _ = data.event_sender.send(msg.clone());
+            *client_slot = Some(client);
+            HttpResponse::Ok().body(msg)
+        }
+        Err(e) => {
+            let msg = format!("Mount did not connect: {e}");
+            eprintln!("{msg}");
+            let _ = data.event_sender.send(msg.clone());
+            HttpResponse::InternalServerError().body(msg)
+        }
+    }
+}
+
+/// POST /mount/disconnect — disconnect the mount only (the camera stays).
+#[post("/mount/disconnect")]
+pub async fn handle_mount_disconnect(data: web::Data<AppState>) -> impl Responder {
+    if data.is_running.load(Ordering::Relaxed) {
+        return HttpResponse::Conflict().body("A slew or a sequence is running. Stop it first.");
+    }
+    match data.indi_client.write().await.take() {
+        Some(client) => {
+            let _ = disconnect_mount(&client).await;
+            let _ = data.event_sender.send("Mount disconnected.".to_string());
+            HttpResponse::Ok().body("Mount disconnected.")
+        }
+        None => HttpResponse::Ok().body("Mount was not connected."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_dms, parse_hms};
+
+    #[test]
+    fn parse_hms_valid_and_bounds() {
+        assert!((parse_hms("0:00:00").unwrap() - 0.0).abs() < 1e-12);
+        assert!((parse_hms(" 12:30:00 ").unwrap() - 12.5).abs() < 1e-12);
+        assert!((parse_hms("23:59:59.9").unwrap() - (23.0 + 59.0 / 60.0 + 59.9 / 3600.0)).abs() < 1e-9);
+        assert!((parse_hms("24:00:00").unwrap() - 24.0).abs() < 1e-12);
+
+        assert!(parse_hms("24:00:01").is_none());
+        assert!(parse_hms("-1:00:00").is_none());
+        assert!(parse_hms("-0:10:00").is_none());
+        assert!(parse_hms("12:60:00").is_none());
+        assert!(parse_hms("12:00:60").is_none());
+        assert!(parse_hms("12:-5:00").is_none());
+        assert!(parse_hms("12:34").is_none());
+        assert!(parse_hms("12:30:00:00").is_none());
+        assert!(parse_hms("abc:00:00").is_none());
+        assert!(parse_hms("").is_none());
+    }
+
+    #[test]
+    fn parse_dms_preserves_signs_and_bounds() {
+        assert!((parse_dms("0:00:00").unwrap() - 0.0).abs() < 1e-12);
+        assert!((parse_dms("+0:30:00").unwrap() - 0.5).abs() < 1e-12);
+        assert!((parse_dms("-0:30:00").unwrap() - (-0.5)).abs() < 1e-12);
+        assert!((parse_dms("-0:00:01").unwrap() - (-1.0 / 3600.0)).abs() < 1e-12);
+        assert!((parse_dms("-5:20:24.78").unwrap() - (-5.340216666666667)).abs() < 1e-9);
+        assert!((parse_dms("90:00:00").unwrap() - 90.0).abs() < 1e-12);
+        assert!((parse_dms("-90:00:00").unwrap() - (-90.0)).abs() < 1e-12);
+
+        assert!(parse_dms("90:00:01").is_none());
+        assert!(parse_dms("-90:00:01").is_none());
+        assert!(parse_dms("-91:00:00").is_none());
+        assert!(parse_dms("10:60:00").is_none());
+        assert!(parse_dms("10:00:60").is_none());
+        assert!(parse_dms("10:-5:00").is_none());
+        assert!(parse_dms("abc:0:0").is_none());
+        assert!(parse_dms("12:34").is_none());
+        assert!(parse_dms("").is_none());
+    }
 }
