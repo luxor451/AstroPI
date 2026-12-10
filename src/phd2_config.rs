@@ -544,6 +544,33 @@ pub fn read_phd2_profile() -> Phd2ProfileConfig {
     cfg
 }
 
+/// PHD2 multi-star guiding flag (`[profile/1/guider/multistar] enabled`).
+/// PHD2 enables it by default, so a missing key reads as on.
+pub fn read_multistar() -> bool {
+    phd2_ini_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|c| {
+            get_ini_value(&parse_ini(&c), "profile/1/guider/multistar", "enabled")
+                .map(|v| v.trim() == "1")
+        })
+        .unwrap_or(true)
+}
+
+/// Write the multi-star flag. PHD2 must not be running: it rewrites its
+/// config on exit and has no JSON-RPC method for this setting.
+pub fn write_multistar(enabled: bool) -> Result<(), String> {
+    let ini_path = phd2_ini_path().ok_or_else(|| "HOME environment variable is not set".to_string())?;
+    let existing = std::fs::read_to_string(&ini_path).unwrap_or_default();
+    let mut sections = parse_ini(&existing);
+    upsert_ini_key(
+        &mut sections,
+        "profile/1/guider/multistar",
+        "enabled",
+        if enabled { "1" } else { "0" }.to_string(),
+    );
+    atomic_write_file(&ini_path, &serialize_ini(&sections))
+}
+
 fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
     let parent = path
         .parent()
@@ -1129,4 +1156,128 @@ pub async fn prepare_guide_camera() -> Result<Option<String>, String> {
     Ok(Some(format!(
         "Guide camera ready on {resolved} ({fmt} {size}{mono})"
     )))
+}
+
+/// A star PHD2 is guiding on, as recorded in its debug log.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct GuideStar {
+    /// Guide camera pixels. Secondary stars are shifted with the primary since selection.
+    pub x: f64,
+    pub y: f64,
+    pub snr: f64,
+    pub primary: bool,
+    /// `used`, `lost` (not found in its search box) or `rejected` (moved too far this frame).
+    pub state: String,
+}
+
+/// Newest `PHD2_DebugLog_*.txt` under PHD2's log folders.
+fn newest_phd2_debug_log() -> Option<PathBuf> {
+    let home = home_dir()?;
+    [home.join("PHD2"), home.join("Documents").join("PHD2")]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.starts_with("PHD2_DebugLog_") && n.ends_with(".txt")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p)
+}
+
+/// Stars PHD2 currently guides on (primary first), from the tail of its debug log.
+/// Empty when the log has no star selection.
+pub fn read_guide_stars() -> Vec<GuideStar> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 256 * 1024;
+    let Some(path) = newest_phd2_debug_log() else { return Vec::new() };
+    let Ok(mut f) = std::fs::File::open(&path) else { return Vec::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(TAIL)));
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    parse_guide_stars(&String::from_utf8_lossy(&buf))
+}
+
+/// Parse PHD2 debug-log text (see `guider_multistar.cpp`): the last
+/// `MultiStar: List (n): {x, y}(snr), ...` line gives the stars at selection,
+/// the last per-frame `MultiStar: [#i dx,dy,w,FLAG] ...` line their state, and
+/// `secondary guide stars cleared` drops the secondaries. The primary's current
+/// position comes from the caller (lock position + offset), so secondaries are
+/// returned at their selection position.
+pub(crate) fn parse_guide_stars(log: &str) -> Vec<GuideStar> {
+    let mut stars: Vec<GuideStar> = Vec::new();
+    let mut flags: HashMap<usize, String> = HashMap::new();
+    for line in log.lines() {
+        if let Some(i) = line.find("MultiStar: List (") {
+            stars.clear();
+            flags.clear();
+            let rest = &line[i..];
+            let Some(colon) = rest.find("):") else { continue };
+            for item in rest[colon + 2..].split("),") {
+                let item = item.trim();
+                let (Some(o), Some(c), Some(p)) = (item.find('{'), item.find('}'), item.find('(')) else { continue };
+                let mut xy = item[o + 1..c].split(',').map(|v| v.trim().parse::<f64>());
+                let (Some(Ok(x)), Some(Ok(y))) = (xy.next(), xy.next()) else { continue };
+                let snr = item[p + 1..].trim_end_matches(')').trim().parse::<f64>().unwrap_or(0.0);
+                stars.push(GuideStar { x, y, snr, primary: stars.is_empty(), state: "used".into() });
+            }
+        } else if line.contains("secondary guide stars cleared") {
+            stars.truncate(1);
+            flags.clear();
+        } else if line.contains("MultiStar: [#") {
+            flags.clear();
+            for part in line.split('[').skip(1) {
+                let Some(body) = part.strip_prefix('#') else { continue };
+                let body = body.split(']').next().unwrap_or("");
+                let mut it = body.splitn(2, ' ');
+                let (Some(idx), Some(vals)) = (it.next(), it.next()) else { continue };
+                let (Ok(idx), Some(flag)) = (idx.parse::<usize>(), vals.rsplit(',').next()) else { continue };
+                flags.insert(idx, flag.trim().to_string());
+            }
+        }
+    }
+    // "DZ" stars were erased from PHD2's list, which shifts the later indices.
+    let mut out = Vec::with_capacity(stars.len());
+    let mut idx = 0usize;
+    for (n, mut s) in stars.into_iter().enumerate() {
+        if n == 0 {
+            out.push(s);
+            continue;
+        }
+        idx += 1;
+        match flags.get(&idx).map(String::as_str) {
+            Some("DZ") => continue,
+            Some("L") => s.state = "lost".into(),
+            Some(f) if f.starts_with('M') || f == "R" => s.state = "rejected".into(),
+            _ => {}
+        }
+        out.push(s);
+    }
+    out
+}
+
+#[cfg(test)]
+mod guide_star_tests {
+    use super::parse_guide_stars;
+
+    #[test]
+    fn parses_list_flags_and_clear() {
+        let log = "17:27:01.387 00.000 1 MultiStar: List (3): {640.81, 374.50}(74.2), {100.00, 200.50}(30.0), {300.25, 50.00}(12.5), \n\
+                   17:27:05.000 00.000 1 MultiStar: [#1 0.10,0.20,0.40,U] [#2 0.00,0.00,0.00,L] \n";
+        let s = parse_guide_stars(log);
+        assert_eq!(s.len(), 3);
+        assert!(s[0].primary && (s[0].x - 640.81).abs() < 1e-9 && (s[0].snr - 74.2).abs() < 1e-9);
+        assert_eq!(s[1].state, "used");
+        assert_eq!((s[2].x, s[2].y, s[2].state.as_str()), (300.25, 50.0, "lost"));
+
+        let cleared = format!("{log}17:28:00 MultiStar: secondary guide stars cleared\n");
+        assert_eq!(parse_guide_stars(&cleared).len(), 1);
+        assert!(parse_guide_stars("nothing here").is_empty());
+    }
 }

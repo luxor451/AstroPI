@@ -110,6 +110,9 @@ LastMenuChoice=INDI Mount
 [profile/1/frame]
 focalLength=182
 
+[profile/1/guider/multistar]
+enabled=1
+
 [profile/1/indi]
 INDIhost=localhost
 INDIport=7624

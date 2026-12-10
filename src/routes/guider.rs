@@ -48,7 +48,13 @@ pub struct ExposurePayload {
 
 #[get("/guider/status")]
 pub async fn guider_status(data: web::Data<AppState>) -> impl Responder {
-    let status = data.phd2.status().await;
+    let mut status = data.phd2.status().await;
+    // PHD2 has no RPC for its (multi-)star list; its debug log records it.
+    if matches!(status.app_state.as_str(), "Selected" | "Calibrating" | "Guiding" | "LostLock" | "Paused") {
+        status.guide_stars = tokio::task::spawn_blocking(crate::phd2_config::read_guide_stars)
+            .await
+            .unwrap_or_default();
+    }
     let settings = data.guide_settings.lock().await.clone();
     HttpResponse::Ok().json(GuiderStatusResponse { status, settings })
 }
@@ -70,13 +76,114 @@ pub async fn guider_connect(
     }
 
     match data.phd2.set_connected(payload.connected).await {
-        Ok(()) => HttpResponse::Ok().body(if payload.connected {
+        Ok(()) => {
+            if payload.connected {
+                let gs = data.guide_settings.lock().await.clone();
+                apply_aggressiveness(&data, &gs).await;
+            }
+            HttpResponse::Ok().body(if payload.connected {
             "PHD2 equipment connected"
         } else {
             "PHD2 equipment disconnected"
-        }),
+        })
+        }
         Err(e) => HttpResponse::InternalServerError().body(e),
     }
+}
+
+/// Stop PHD2 and wait until it has exited (it saves its config on exit).
+async fn stop_phd2_process() {
+    if crate::sim::enabled() {
+        let _ = tokio::task::spawn_blocking(crate::sim::stop_phd2).await;
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(|| {
+        let _ = std::process::Command::new("sudo")
+            .args(["-n", "systemctl", "stop", "phd2-headless"])
+            .output();
+        let _ = std::process::Command::new("pkill").args(["-f", "phd2"]).output();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+    })
+    .await;
+}
+
+/// Start PHD2: the sim's own instance, else the systemd service, else xvfb-run.
+async fn start_phd2_process() -> Result<String, String> {
+    if crate::sim::enabled() {
+        return tokio::task::spawn_blocking(crate::sim::start_phd2)
+            .await
+            .map_err(|e| format!("PHD2 start task panicked: {e}"))?;
+    }
+    tokio::task::spawn_blocking(|| -> Result<String, String> {
+        let sys_out = std::process::Command::new("sudo")
+            .args(["-n", "systemctl", "start", "phd2-headless"])
+            .output();
+        if matches!(sys_out, Ok(ref o) if o.status.success()) {
+            return Ok("Started phd2-headless".to_string());
+        }
+        std::process::Command::new("xvfb-run")
+            .args(["--auto-servernum", "--server-args=-screen 0 1024x768x24", "phd2"])
+            .spawn()
+            .map(|c| format!("Spawned headless PHD2 via xvfb-run (PID {})", c.id()))
+            .map_err(|e| format!("Failed to start headless PHD2: {e}"))
+    })
+    .await
+    .map_err(|e| format!("PHD2 start task panicked: {e}"))?
+}
+
+/// Write the multi-star flag with PHD2 stopped, restart it, and reconnect the
+/// equipment if it was connected (then re-apply the aggressiveness).
+async fn set_multistar_and_restart(data: &web::Data<AppState>, enabled: bool) {
+    let say = |m: String| {
+        println!("{m}");
+        let _ = data.event_sender.send(m);
+    };
+    let was_connected = data.phd2.status().await.equipment_connected;
+    let _ = data.phd2.stop_if_active(&data.event_sender).await;
+    stop_phd2_process().await;
+    if let Err(e) = tokio::task::spawn_blocking(move || crate::phd2_config::write_multistar(enabled))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        say(format!("PHD2 multi-star not saved: {e}"));
+        return;
+    }
+    if let Err(e) = start_phd2_process().await {
+        say(format!("PHD2 multi-star saved, but PHD2 did not restart: {e}"));
+        return;
+    }
+    say(format!(
+        "PHD2 restarted with multi-star guiding {}.",
+        if enabled { "on" } else { "off" }
+    ));
+    if !was_connected {
+        return;
+    }
+    // The client reconnects to PHD2's server on its own; give it up to 30 s.
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if data.phd2.is_connected().await && data.phd2.set_connected(true).await.is_ok() {
+            let gs = data.guide_settings.lock().await.clone();
+            apply_aggressiveness(data, &gs).await;
+            say("PHD2 equipment reconnected.".to_string());
+            return;
+        }
+    }
+    say("PHD2 restarted; connect the equipment again from the Guider tab.".to_string());
+}
+
+/// Push the RA/Dec aggressiveness to PHD2, reporting the outcome over SSE.
+async fn apply_aggressiveness(data: &web::Data<AppState>, gs: &GuideSettings) {
+    let msg = match data
+        .phd2
+        .set_aggressiveness(gs.ra_aggressiveness_pct, gs.dec_aggressiveness_pct)
+        .await
+    {
+        Ok(m) => m,
+        Err(e) => format!("PHD2 aggressiveness not applied: {e}"),
+    };
+    println!("{msg}");
+    let _ = data.event_sender.send(msg);
 }
 
 #[post("/guider/loop")]
@@ -225,11 +332,21 @@ pub async fn guider_settings(
     payload: web::Json<GuideSettings>,
     data: web::Data<AppState>,
 ) -> impl Responder {
-    {
-        let mut gs = data.guide_settings.lock().await;
-        *gs = payload.into_inner();
-    }
+    let gs = payload.into_inner();
+    let previous = std::mem::replace(&mut *data.guide_settings.lock().await, gs.clone());
     let _ = data.event_sender.send("Guider settings updated.".to_string());
+    if gs.multistar != previous.multistar || gs.multistar != crate::phd2_config::read_multistar() {
+        // PHD2 has no RPC for this: stop it, edit its profile, start it again.
+        // Runs in the background; progress arrives over SSE.
+        let data = data.clone();
+        tokio::spawn(async move { set_multistar_and_restart(&data, gs.multistar).await });
+        return HttpResponse::Ok().body("Guider settings updated; restarting PHD2 for multi-star");
+    }
+    // PHD2 stores the aggressiveness in its profile; if it isn't running now,
+    // the values are applied again on the next equipment connect.
+    if data.phd2.is_connected().await {
+        apply_aggressiveness(&data, &gs).await;
+    }
     HttpResponse::Ok().body("Guider settings updated")
 }
 
@@ -395,7 +512,8 @@ pub async fn guider_profile_save(
     HttpResponse::Ok().json(cfg)
 }
 
-fn fits_to_preview_jpeg(fits_path: &Path) -> Result<Vec<u8>, String> {
+/// Stretch a guide FITS to a ≤640 px wide JPEG; also returns the full frame size.
+fn fits_to_preview_jpeg(fits_path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     let bytes = std::fs::read(fits_path)
         .map_err(|e| format!("Failed to read FITS {}: {e}", fits_path.display()))?;
     if bytes.len() < 2880 {
@@ -543,7 +661,7 @@ fn fits_to_preview_jpeg(fits_path: &Path) -> Result<Vec<u8>, String> {
         .write_with_encoder(encoder)
         .map_err(|e| format!("JPEG encode error: {e}"))?;
 
-    Ok(jpeg_buf)
+    Ok((jpeg_buf, width as u32, height as u32))
 }
 
 #[get("/guider/frame")]
@@ -562,10 +680,13 @@ pub async fn guider_frame(data: web::Data<AppState>) -> impl Responder {
     .await;
 
     match res {
-        Ok(Ok(jpeg)) => HttpResponse::Ok()
+        Ok(Ok((jpeg, w, h))) => {
+            data.phd2.set_frame_size(w, h).await;
+            HttpResponse::Ok()
             .insert_header(("Content-Type", "image/jpeg"))
             .insert_header(("Cache-Control", "no-store"))
-            .body(jpeg),
+            .body(jpeg)
+        }
         Ok(Err(e)) => HttpResponse::InternalServerError().body(e),
         Err(e) => HttpResponse::InternalServerError().body(format!("Frame task panicked: {e}")),
     }
@@ -618,7 +739,8 @@ mod tests {
             std::process::id()
         ));
         std::fs::write(&tmp_path, &buf).expect("write temp fits");
-        let jpeg = fits_to_preview_jpeg(&tmp_path).expect("fits_to_preview_jpeg");
+        let (jpeg, fw, fh) = fits_to_preview_jpeg(&tmp_path).expect("fits_to_preview_jpeg");
+        assert_eq!((fw, fh), (64, 64));
         let _ = std::fs::remove_file(&tmp_path);
 
         let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)

@@ -2,6 +2,7 @@ use core::f64;
 
 use crate::camera::AstroCamera;
 use crate::capture_solve::{capture_and_solve, CaptureSettings};
+use crate::epoch::j2000_to_mount;
 use astro_pi_plate_solving::{CameraConfig, CoordinateEquatorial};
 use eqmod_communication::{IndiClient, IndiError};
 use std::sync::atomic::AtomicBool;
@@ -22,15 +23,17 @@ pub async fn goto_closed_loop(
     cam_config: &CameraConfig,
     last_solve_rotation: Option<&tokio::sync::RwLock<Option<f64>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Set target coordinates
+    // `target_pos` is J2000, like the plate solver's answers. The mount works in
+    // equator-of-date coordinates, so only what is sent to it is precessed.
     let _ = sender.send("Starting Goto sequence...".to_string());
 
-    let target_ra = target_pos.ra.to_hours();
+    let target_ra = target_pos.ra.to_hours().rem_euclid(24.0);
     let target_dec = target_pos.dec.to_degrees();
+    let (mount_ra, mount_dec) = j2000_to_mount(target_ra, target_dec);
 
     let msg = format!(
-        "Slewing to coordinates: RA={:.4}, Dec={:.4}",
-        target_ra, target_dec
+        "Slewing to J2000 RA={:.4}h Dec={:.4}° (mount JNow RA={:.4}h Dec={:.4}°)",
+        target_ra, target_dec, mount_ra, mount_dec
     );
     println!("{}", msg);
     let _ = sender.send(msg);
@@ -41,7 +44,7 @@ pub async fn goto_closed_loop(
         return Ok(());
     }
 
-    client.goto(target_ra, target_dec, Some(is_running)).await?;
+    client.goto(mount_ra, mount_dec, Some(is_running)).await?;
 
     if !close_loop {
         let _ = sender.send("Closed loop disabled, goto finished.".to_string());
@@ -118,13 +121,16 @@ pub async fn goto_closed_loop(
         let ddec_deg = target_dec - solved_dec;
         distance_arcsec = dra_deg.hypot(ddec_deg) * 3600.0;
 
+        // Sync in the mount's own frame: a J2000 sync would shift its model by
+        // the precession since 2000 (~22′ in 2026) for every later GoTo.
+        let (sync_ra, sync_dec) = j2000_to_mount(solved_ra, solved_dec);
         let (before_ra, before_dec) = client.get_coordinates().await;
-        if let Err(e) = client.sync(solved_ra, solved_dec).await {
+        if let Err(e) = client.sync(sync_ra, sync_dec).await {
             let msg = format!("Warning: sync failed: {}", e);
             eprintln!("{}", msg);
             let _ = sender.send(msg);
         } else {
-            crate::sim::note_sync(before_ra, before_dec, solved_ra, solved_dec);
+            crate::sim::note_sync(before_ra, before_dec, sync_ra, sync_dec);
         }
 
         let msg = format!(
@@ -140,7 +146,7 @@ pub async fn goto_closed_loop(
         // Always re-slew after a sync, even when already within tolerance: the
         // sync has fixed the pointing model, so this short slew removes the
         // residual offset instead of leaving the scope up to TOLERANCE off.
-        client.goto(target_ra, target_dec, Some(is_running)).await?;
+        client.goto(mount_ra, mount_dec, Some(is_running)).await?;
 
         if distance_arcsec <= TARGET_TOLERANCE_ARCSEC {
             break;

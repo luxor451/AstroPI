@@ -1,6 +1,7 @@
 mod astrometry_solver;
 mod camera;
 mod capture_solve;
+mod epoch;
 mod goto_closed_loop;
 mod indi_camera;
 mod mount_config;
@@ -45,6 +46,7 @@ use routes::mount::{
     list_mount_devices, handle_mount_connect, handle_mount_disconnect,
 };
 use routes::polar_align::{polar_capture_solve, polar_rotate_ra};
+use routes::saved_sequences::{delete_sequence, list_sequences, save_sequence};
 use routes::sequence::{handle_pause, handle_start_sequence, handle_stop};
 use routes::settings::{get_location, get_settings, update_location, update_settings};
 use routes::sim::{sim_home, sim_page, sim_polar_error, sim_reset, sim_rotation, sim_state};
@@ -53,6 +55,12 @@ use routes::system::{handle_reboot, handle_shutdown, update_time};
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    // raw_tools.py keeps its companion previews under the same storage root.
+    if std::env::var_os("ASTROPI_STORAGE").is_none() {
+        let root = sim::storage_root();
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        std::env::set_var("ASTROPI_STORAGE", root);
+    }
     if sim::enabled() {
         println!(
             "*** SIMULATION MODE: mount = INDI {}, camera = sky-survey simulator, storage = {} ***",
@@ -190,7 +198,10 @@ async fn main() -> std::io::Result<()> {
         should_pause: Arc::new(AtomicBool::new(false)),
         active_flip_config: Mutex::new(None),
         phd2,
-        guide_settings: Mutex::new(GuideSettings::default()),
+        guide_settings: Mutex::new(GuideSettings {
+            multistar: phd2_config::read_multistar(),
+            ..GuideSettings::default()
+        }),
         last_solve_rotation_deg: RwLock::new(None),
     });
 
@@ -239,6 +250,9 @@ async fn main() -> std::io::Result<()> {
             .service(handle_start_sequence)
             .service(handle_stop)
             .service(handle_pause)
+            .service(list_sequences)
+            .service(save_sequence)
+            .service(delete_sequence)
             // Settings & location
             .service(get_location)
             .service(update_location)

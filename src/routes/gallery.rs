@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 
 use astro_pi_plate_solving::CoordinateEquatorial;
 
-use crate::astrometry_solver::solve_with_astrometry;
+use crate::astrometry_solver::{find_raw_tools, solve_with_astrometry};
 use crate::state::AppState;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -16,7 +16,6 @@ static CAPTURES_ROOT: LazyLock<PathBuf> = LazyLock::new(|| crate::sim::storage("
 static THUMB_CACHE: LazyLock<PathBuf> = LazyLock::new(|| crate::sim::storage(".thumbnails"));
 static PREVIEW_DIR: LazyLock<PathBuf> = LazyLock::new(|| crate::sim::storage(".previews"));
 static FITS_DIR: LazyLock<PathBuf> = LazyLock::new(|| crate::sim::storage("fits"));
-const RAW_TOOLS: &str = "scripts/raw_tools.py";
 
 fn raw_ext(ext: &str) -> bool {
     matches!(ext, "cr3" | "cr2" | "nef" | "arw" | "dng" | "raf" | "orf")
@@ -27,10 +26,16 @@ fn is_image(ext: &str) -> bool {
 }
 
 /// Run `python3 scripts/raw_tools.py <args>` and return success/stderr.
+/// Blocking: from a handler use [`run_raw_tool_async`].
 fn run_raw_tool(args: &[&str]) -> Result<String, String> {
+    run_raw_tool_env(args, &[])
+}
+
+fn run_raw_tool_env(args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
     let out = Command::new("python3")
-        .arg(RAW_TOOLS)
+        .arg(find_raw_tools())
         .args(args)
+        .envs(envs.iter().copied())
         .output()
         .map_err(|e| format!("Failed to spawn python3: {e}"))?;
 
@@ -39,6 +44,30 @@ fn run_raw_tool(args: &[&str]) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
+}
+
+const RAW_TOOL_JOBS: usize = 2;
+
+/// [`run_raw_tool`] on the blocking pool. Python takes seconds per RAW/FITS on
+/// the Radxa; run inline it would hold an actix worker, and a gallery page
+/// loading a dozen thumbnails would stall every other request (/status, /ping).
+///
+/// At most [`RAW_TOOL_JOBS`] run at once: a folder's first visit would otherwise
+/// start one python3 per thumbnail, each importing numpy/rawpy and debayering
+/// a 24 MP frame, on a 4 GB board that may also be post-processing a sequence.
+async fn run_raw_tool_async(args: Vec<String>) -> Result<String, String> {
+    static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(RAW_TOOL_JOBS);
+    let _permit = JOBS.acquire().await.map_err(|e| format!("raw_tools queue closed: {e}"))?;
+    tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_raw_tool(&refs)
+    })
+    .await
+    .map_err(|e| format!("raw_tools task failed: {e}"))?
+}
+
+fn path_arg(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
 }
 
 /// Sanitize a client-supplied relative gallery path.
@@ -278,11 +307,13 @@ pub async fn gallery_thumbnail(query: web::Query<PathQuery>) -> impl Responder {
         if let Err(e) = ensure_dir(&cache_path) {
             return HttpResponse::InternalServerError().body(e.to_string());
         }
-        if let Err(e) = run_raw_tool(&[
-            "thumbnail",
-            abs.to_str().unwrap_or(""),
-            cache_path.to_str().unwrap_or(""),
-        ]) {
+        if let Err(e) = run_raw_tool_async(vec![
+            "thumbnail".into(),
+            path_arg(&abs),
+            path_arg(&cache_path),
+        ])
+        .await
+        {
             return HttpResponse::InternalServerError().body(format!("Thumbnail error: {e}"));
         }
     }
@@ -319,23 +350,29 @@ pub async fn gallery_preview(query: web::Query<PreviewQuery>) -> impl Responder 
     let lo = query.lo.unwrap_or(0.1).to_string();
     let hi = query.hi.unwrap_or(99.9).to_string();
 
-    // Write to a temp file
+    // Unique temp file: previews now run concurrently on the blocking pool.
+    static PREVIEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = std::env::temp_dir().join(format!(
-        "astropi_preview_{}.jpg",
-        abs.file_stem().unwrap_or_default().to_string_lossy()
+        "astropi_preview_{}_{}.jpg",
+        std::process::id(),
+        PREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
 
-    if let Err(e) = run_raw_tool(&[
-        "preview",
-        abs.to_str().unwrap_or(""),
-        tmp.to_str().unwrap_or(""),
-        &lo,
-        &hi,
-    ]) {
+    if let Err(e) = run_raw_tool_async(vec![
+        "preview".into(),
+        path_arg(&abs),
+        path_arg(&tmp),
+        lo,
+        hi,
+    ])
+    .await
+    {
         return HttpResponse::InternalServerError().body(format!("Preview error: {e}"));
     }
 
-    match std::fs::read(&tmp) {
+    let read = std::fs::read(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    match read {
         Ok(data) => HttpResponse::Ok().content_type("image/jpeg").body(data),
         Err(e) => HttpResponse::InternalServerError().body(e.to_string()),
     }
@@ -374,11 +411,7 @@ pub async fn gallery_convert_fits(body: web::Json<ConvertPayload>) -> impl Respo
         });
     }
 
-    match run_raw_tool(&[
-        "fits",
-        abs.to_str().unwrap_or(""),
-        fits_path.to_str().unwrap_or(""),
-    ]) {
+    match run_raw_tool_async(vec!["fits".into(), path_arg(&abs), path_arg(&fits_path)]).await {
         Ok(_) => HttpResponse::Ok().json(ConvertResponse {
             fits_path: format!("{stem}.fits"),
             message: "Converted successfully".into(),
@@ -414,7 +447,7 @@ pub async fn gallery_fits_header(query: web::Query<PathQuery>) -> impl Responder
         None => return HttpResponse::NotFound().body("FITS file not found"),
     };
 
-    match run_raw_tool(&["fitshdr", abs.to_str().unwrap_or("")]) {
+    match run_raw_tool_async(vec!["fitshdr".into(), path_arg(&abs)]).await {
         Ok(json_str) => HttpResponse::Ok()
             .content_type("application/json")
             .body(json_str),
@@ -599,6 +632,7 @@ pub async fn gallery_platesolve(
         let c = data.indi_client.read().await;
         if let Some(client) = c.as_ref() {
             let (ra_h, dec) = client.get_coordinates().await;
+            let (ra_h, dec) = crate::epoch::mount_to_j2000(ra_h, dec);
             (ra_h * 15.0, dec)
         } else {
             (0.0, 0.0)
@@ -636,7 +670,13 @@ pub async fn gallery_platesolve(
             abs_str, ra_deg, dec_deg, scale,
         ));
 
-        run_raw_tool(&["solve", &abs_str, &ra_s, &dec_s, &scale_lo, &scale_hi])
+        // Nobody is waiting on a slew here, and a full-size R8 FITS is far
+        // slower to load on the Radxa than a GoTo snap: give it more time
+        // than the 18 s default budget.
+        run_raw_tool_env(
+            &["solve", &abs_str, &ra_s, &dec_s, &scale_lo, &scale_hi],
+            &[("ASTROPI_SOLVE_BUDGET_S", "60")],
+        )
     })
     .await;
 
@@ -755,7 +795,8 @@ pub async fn gallery_platesolve_snap(data: web::Data<AppState>) -> impl Responde
     let (mount_ra_h, mount_dec_deg) = {
         let c = data.indi_client.read().await;
         if let Some(client) = c.as_ref() {
-            client.get_coordinates().await
+            let (ra_h, dec) = client.get_coordinates().await;
+            crate::epoch::mount_to_j2000(ra_h, dec)
         } else {
             (0.0, 0.0)
         }

@@ -41,6 +41,9 @@ pub struct SequenceItem {
     pub auto_exposure: bool,
     #[serde(default)]
     pub target_adu_pct: Option<f64>,
+    /// Plan step this belongs to: its frames are recorded in the saved sequence.
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -244,9 +247,9 @@ pub fn make_initial_guess(
 pub struct MeridianFlipConfig {
     /// Observatory longitude in degrees (East-positive).
     pub longitude_deg: f64,
-    /// Target RA in hours (0…24).
+    /// Target RA in hours (0…24), equator of date (sent to the mount as is).
     pub target_ra_h: f64,
-    /// Target Dec in degrees (-90…90).
+    /// Target Dec in degrees (-90…90), equator of date.
     pub target_dec_deg: f64,
     /// How many hours *past* the meridian the mount is allowed before
     /// triggering a flip (e.g. 0.1 h ≈ 6 min). Prevents flipping back and
@@ -359,6 +362,41 @@ async fn auto_expose_flat(
     println!("{done_msg}");
     let _ = sender.send(done_msg);
     Ok(exp)
+}
+
+/// First frame number ≥ `start` with no `<prefix>_<number>.*` in `dir`. Numbers restart
+/// with every run, so re-running or resuming a target on the same date would otherwise
+/// overwrite the frames already there.
+fn free_frame_number(dir: &std::path::Path, prefix: &str, start: u32) -> u32 {
+    let taken: std::collections::HashSet<u32> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let stem = path.file_stem()?.to_str()?;
+            stem.strip_prefix(prefix)?.strip_prefix('_')?.parse().ok()
+        })
+        .collect();
+    (start..).find(|n| !taken.contains(n)).unwrap_or(start)
+}
+
+#[cfg(test)]
+mod frame_number_tests {
+    use super::free_frame_number;
+
+    #[test]
+    fn skips_numbers_already_on_disk() {
+        let dir = std::env::temp_dir().join(format!("astropi_frame_number_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["M31 P01_20261210_Light_0001.fits", "M31 P01_20261210_Light_0002.cr3", "M31 P01_20261209_Light_0003.fits"] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        assert_eq!(free_frame_number(&dir, "M31 P01_20261210_Light", 1), 3);
+        assert_eq!(free_frame_number(&dir, "M31 P01_20261210_Light", 5), 5);
+        assert_eq!(free_frame_number(&dir, "M31 P02_20261210_Light", 1), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 pub async fn run_sequence(
@@ -687,13 +725,13 @@ pub async fn run_sequence(
 
             // Snapshot actual mount coordinates just before the shutter opens.
             let (mount_ra_deg, mount_dec_deg) = if let Some(client) = indi_client {
+                // The FITS header (RA/DEC, OBJCTRA/OBJCTDEC) is J2000.
                 let (ra_h, dec) = client.get_coordinates().await;
+                let (ra_h, dec) = crate::epoch::mount_to_j2000(ra_h, dec);
                 (Some(ra_h * 15.0), Some(dec))
             } else {
-                (
-                    flip_config.map(|c| c.target_ra_h * 15.0),
-                    flip_config.map(|c| c.target_dec_deg),
-                )
+                let j2000 = flip_config.map(|c| crate::epoch::mount_to_j2000(c.target_ra_h, c.target_dec_deg));
+                (j2000.map(|(ra_h, _)| ra_h * 15.0), j2000.map(|(_, dec)| dec))
             };
 
             let frame_type = match item.item_type {
@@ -751,6 +789,7 @@ pub async fn run_sequence(
                 let offset_bg = settings.offset;
                 let camera_model_bg = camera_model.to_string();
                 let custom_suffix_bg = custom_suffix.to_string();
+                let item_id_bg = item.id.clone();
                 let frame_type_bg = frame_type.fits_imagetyp().to_string();
                 let item_type_bg = match item.item_type {
                     SequenceType::Light => "Light",
@@ -774,17 +813,21 @@ pub async fn run_sequence(
                         } else {
                             format!("_{}", custom_suffix_bg)
                         };
-                        let new_filename = format!(
-                            "{}_{}_{}{}{}_{:04}.{}",
-                            target_bg, date_bg, item_type_bg, model_part, suffix_part, idx, ext_str
+                        let prefix = format!(
+                            "{}_{}_{}{}{}",
+                            target_bg, date_bg, item_type_bg, model_part, suffix_part
                         );
-                        let new_path = save_dir_bg.join(&new_filename);
+                        let number = free_frame_number(&save_dir_bg, &prefix, idx);
+                        let new_path = save_dir_bg.join(format!("{prefix}_{number:04}.{ext_str}"));
                         if let Err(e) = std::fs::rename(&path_bg, &new_path) {
                             eprintln!("Failed to rename file: {}", e);
                             let _ =
                                 sender_bg.send(format!("Warning: Failed to rename file: {}", e));
                         } else {
                             println!("Saved to {}", new_path.display());
+                            if let Some(id) = &item_id_bg {
+                                crate::routes::saved_sequences::record_frame(id, &new_path);
+                            }
 
                             // Convert captured image to JPEG for live preview
                             let seq_preview_path = PathBuf::from("imgs/sequence_latest.jpg");
@@ -957,7 +1000,8 @@ pub async fn run_sequence(
         }
     }
 
-    let msg = format!("Sequence complete! Captured {} frames total.", total_count);
+    // Not "Sequence complete": more targets may follow.
+    let msg = format!("{target}: {total_count} frames captured.");
     println!("{}", msg);
     let _ = sender.send(msg);
 

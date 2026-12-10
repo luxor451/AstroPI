@@ -160,6 +160,9 @@ pub struct SequenceItemBackend {
     pub panel_index: Option<u32>,
     #[serde(default, rename = "panelTotal", skip_serializing_if = "Option::is_none")]
     pub panel_total: Option<u32>,
+    /// Camera angle the panels were laid out for, to set it again another night.
+    #[serde(default, rename = "frameAngleDeg", skip_serializing_if = "Option::is_none")]
+    pub frame_angle_deg: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -195,6 +198,7 @@ pub struct SequenceStateUpdate {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
 pub struct GuideSettings {
     pub dither_enabled: bool,
     pub dither_every: u32,
@@ -204,19 +208,29 @@ pub struct GuideSettings {
     pub settle_time_s: f64,
     pub settle_timeout_s: f64,
     pub auto_guide_sequence: bool,
+    /// PHD2 RA guide algorithm aggressiveness, percent (PHD2's default is 70).
+    pub ra_aggressiveness_pct: f64,
+    /// PHD2 Dec guide algorithm aggressiveness, percent (PHD2's default is 100).
+    pub dec_aggressiveness_pct: f64,
+    /// PHD2 multi-star guiding. Lives in PHD2's profile, so changing it
+    /// restarts PHD2; read from the profile at startup.
+    pub multistar: bool,
 }
 
 impl Default for GuideSettings {
     fn default() -> Self {
         Self {
             dither_enabled: true,
-            dither_every: 1,
+            dither_every: 5,
             dither_pixels: 5.0,
             dither_ra_only: false,
             settle_pixels: 1.5,
             settle_time_s: 8.0,
             settle_timeout_s: 45.0,
             auto_guide_sequence: true,
+            ra_aggressiveness_pct: 70.0,
+            dec_aggressiveness_pct: 100.0,
+            multistar: true,
         }
     }
 }

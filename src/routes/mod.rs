@@ -3,6 +3,7 @@ pub mod gallery;
 pub mod guider;
 pub mod mount;
 pub mod polar_align;
+pub mod saved_sequences;
 pub mod sequence;
 pub mod settings;
 pub mod sim;

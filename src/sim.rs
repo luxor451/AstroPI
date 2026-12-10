@@ -305,38 +305,7 @@ fn wrap180(deg: f64) -> f64 {
     if w > 180.0 { w - 360.0 } else { w }
 }
 
-/// Julian centuries since J2000.0 for the current system time.
-fn centuries_since_j2000() -> f64 {
-    let unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    (unix / 86400.0 + 2440587.5 - 2451545.0) / 36525.0
-}
-
-/// IAU 1976 precession angles (ζ, z, θ) in radians.
-fn precession_angles(t: f64) -> (f64, f64, f64) {
-    let a = (1.0_f64 / 3600.0).to_radians();
-    let zeta = (2306.2181 * t + 0.30188 * t * t + 0.017998 * t * t * t) * a;
-    let z = (2306.2181 * t + 1.09468 * t * t + 0.018203 * t * t * t) * a;
-    let theta = (2004.3109 * t - 0.42665 * t * t - 0.041833 * t * t * t) * a;
-    (zeta, z, theta)
-}
-
-/// Mean equator of date → J2000 (degrees). Inverse of the app's `j2000ToDate`.
-fn eod_to_j2000(ra_deg: f64, dec_deg: f64) -> (f64, f64) {
-    eod_to_j2000_at(ra_deg, dec_deg, centuries_since_j2000())
-}
-
-fn eod_to_j2000_at(ra_deg: f64, dec_deg: f64, t: f64) -> (f64, f64) {
-    let (zeta, z, theta) = precession_angles(t);
-    let (ra, dec) = (ra_deg.to_radians() - z, dec_deg.to_radians());
-    let a = dec.cos() * ra.sin();
-    let b = theta.cos() * dec.cos() * ra.cos() + theta.sin() * dec.sin();
-    let c = -theta.sin() * dec.cos() * ra.cos() + theta.cos() * dec.sin();
-    let ra0 = a.atan2(b) - zeta;
-    (ra0.to_degrees().rem_euclid(360.0), c.clamp(-1.0, 1.0).asin().to_degrees())
-}
+use crate::epoch::eod_to_j2000;
 
 // ── Guiding: real PHD2 with its built-in Simulator camera ──────────────────
 
@@ -653,26 +622,6 @@ impl SimCamera {
 mod tests {
     use super::*;
 
-    /// Forward J2000 → date, same formulas as the app's `j2000ToDate`.
-    fn j2000_to_eod_at(ra_deg: f64, dec_deg: f64, t: f64) -> (f64, f64) {
-        let (zeta, z, theta) = precession_angles(t);
-        let (ra, dec) = (ra_deg.to_radians() + zeta, dec_deg.to_radians());
-        let a = dec.cos() * ra.sin();
-        let b = theta.cos() * dec.cos() * ra.cos() - theta.sin() * dec.sin();
-        let c = theta.sin() * dec.cos() * ra.cos() + theta.cos() * dec.sin();
-        ((a.atan2(b) + z).to_degrees().rem_euclid(360.0), c.asin().to_degrees())
-    }
-
-    #[test]
-    fn precession_round_trip() {
-        for &(ra, dec) in &[(0.0, 0.0), (250.42, 36.46), (37.95, 89.26), (180.0, -60.0), (359.9, 10.0)] {
-            let (r1, d1) = j2000_to_eod_at(ra, dec, 0.269);
-            let (r2, d2) = eod_to_j2000_at(r1, d1, 0.269);
-            let sep = (wrap180(r2 - ra) * dec.to_radians().cos()).hypot(d2 - dec) * 3600.0;
-            assert!(sep < 0.01, "round trip off by {sep}″ at ({ra}, {dec})");
-        }
-    }
-
     fn site(lat: f64, alt: f64, az: f64) -> SimState {
         SimState { index_ra_arcmin: 0.0, index_dec_arcmin: 0.0, polar_alt_arcmin: alt,
                    polar_az_arcmin: az, rotation_deg: 0.0, latitude: lat, longitude: 0.0 }
@@ -721,13 +670,5 @@ mod tests {
             m.rotation_deg = rot;
             assert_eq!(expected_solver_rotation(&m, pier), want, "rot {rot} pier {pier}");
         }
-    }
-
-    #[test]
-    fn precession_magnitude_2026() {
-        // Pole of date is ~9′ from the J2000 pole in 2026 (t ≈ 0.269).
-        let (_, dec) = eod_to_j2000_at(0.0, 90.0, 0.269);
-        let off = (90.0 - dec) * 60.0;
-        assert!((off - 9.0).abs() < 0.3, "pole offset {off}′");
     }
 }

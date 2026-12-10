@@ -9,6 +9,7 @@ Usage:
   raw_tools.py tiff      <input> <output> [object] [ra_deg] [dec_deg] [focal_mm] [pixel_um] [exptime] [iso]
 """
 
+import os
 import sys
 import json
 import math
@@ -41,8 +42,26 @@ def _raw_to_pil(input_path: str, half_size: bool = False):
     return Image.fromarray(rgb)
 
 
-def _read_fits(path: str):
+_FITS_CACHE: dict = {}
+
+
+def _read_fits_cached(path: str):
+    """`_read_fits` memoised for this process (one file).
+
+    A plate solve reads the same FITS up to six times (one per star-extraction
+    threshold plus the image size); for a 48 MB R8 frame on the Radxa that alone
+    ate most of the solve's time budget.
+    """
+    key = str(Path(path).resolve())
+    if key not in _FITS_CACHE:
+        _FITS_CACHE.clear()
+        _FITS_CACHE[key] = _read_fits(path)
+    return _FITS_CACHE[key]
+
+
+def _read_fits(path: str, header_only: bool = False):
     """Read a FITS file without astropy. Returns (data_array, header_dict).
+    With `header_only`, returns (None, header_dict) without reading the pixels.
 
     Supports BITPIX 8 (uint8), 16 (int16), 32 (int32), -32 (float32), -64 (float64),
     and NAXIS=2 (mono/Bayer) or NAXIS=3 (RGB cube). Applies BZERO / BSCALE.
@@ -81,6 +100,8 @@ def _read_fits(path: str):
                     if key:
                         keywords[key] = val
 
+        if header_only:
+            return None, keywords
         f.seek(header_blocks * 2880)
         bitpix = int(keywords.get('BITPIX', 16))
         naxis = int(keywords.get('NAXIS', 2))
@@ -165,8 +186,14 @@ def _write_fits_16bit(path: str, arr: np.ndarray, keywords: list) -> None:
 
 
 _RAW_EXTS     = ('cr3', 'cr2', 'nef', 'arw', 'dng', 'raf', 'orf')
-_CAPTURES_ROOT = 'imgs/astro_captures'
-_PREVIEW_DIR   = 'imgs/.previews'
+# Same storage root as the backend (`sim::storage_root()`), which exports it as
+# ASTROPI_STORAGE: /media/mmcblk1p1 on the Radxa, sim_storage in sim mode.
+# Without it (manual runs) fall back to the legacy CWD-relative imgs/.
+_STORAGE_ROOT  = os.environ.get('ASTROPI_STORAGE') or 'imgs'
+_CAPTURES_ROOT = os.path.join(_STORAGE_ROOT, 'astro_captures')
+_PREVIEW_DIR   = os.path.join(_STORAGE_ROOT, '.previews')
+# Older builds wrote companions flat (by file name) under imgs/.previews.
+_LEGACY_PREVIEW_DIR = 'imgs/.previews'
 
 
 def _preview_jpeg_path(fits_path: str) -> Path:
@@ -179,12 +206,21 @@ def _preview_jpeg_path(fits_path: str) -> Path:
     """
     p = Path(fits_path)
     try:
-        rel = p.relative_to(_CAPTURES_ROOT)
+        rel = p.resolve().relative_to(Path(_CAPTURES_ROOT).resolve())
     except ValueError:
         rel = Path(p.name)
     dest = Path(_PREVIEW_DIR) / rel.with_suffix('.jpg')
     dest.parent.mkdir(parents=True, exist_ok=True)
     return dest
+
+
+def _existing_preview_jpeg(fits_path: str):
+    """The companion JPEG for `fits_path` if one exists (current or legacy layout)."""
+    dest = _preview_jpeg_path(fits_path)
+    if dest.exists():
+        return dest
+    legacy = Path(_LEGACY_PREVIEW_DIR) / Path(fits_path).with_suffix('.jpg').name
+    return legacy if legacy.exists() else None
 
 
 def _make_companion_jpeg(fits_path: str) -> bool:
@@ -262,10 +298,10 @@ def _fits_to_pil(input_path: str, stretch_lo: float = 0.1, stretch_hi: float = 9
       3. Fall back to FITS data stretch/debayer.
     """
     from PIL import Image
-    companion = _preview_jpeg_path(input_path)
-    if not companion.exists():
-        _make_companion_jpeg(input_path)
-    if companion.exists():
+    companion = _existing_preview_jpeg(input_path)
+    if companion is None and _make_companion_jpeg(input_path):
+        companion = _existing_preview_jpeg(input_path)
+    if companion is not None:
         return Image.open(str(companion))
 
     data, kw = _read_fits(input_path)
@@ -921,7 +957,7 @@ def cmd_enrich_fits(
 
 def cmd_fitshdr(input_path: str):
     """Print FITS header as JSON to stdout."""
-    _, kw = _read_fits(input_path)
+    _, kw = _read_fits(input_path, header_only=True)
     print(json.dumps({k: str(v) for k, v in kw.items()}))
 
 
@@ -958,7 +994,7 @@ def _extract_stars_from_raw(image_path: str, max_stars: int = 300,
     scale_y = float(DOWNSAMPLE)
 
     if ext in ('.fits', '.fit'):
-        data, _ = _read_fits(image_path)
+        data, _ = _read_fits_cached(image_path)
         if data.ndim == 3:
             data = data[:, :, 1] if data.shape[2] >= 2 else data.mean(axis=2)
         h, w = data.shape
@@ -1071,8 +1107,8 @@ def _image_size(image_path: str):
     """(width, height) in the full-resolution pixel frame the star list uses."""
     ext = Path(image_path).suffix.lower()
     if ext in ('.fits', '.fit'):
-        data, _ = _read_fits(image_path)
-        return data.shape[1], data.shape[0]
+        _, kw = _read_fits(image_path, header_only=True)
+        return int(kw.get('NAXIS1', 0)), int(kw.get('NAXIS2', 0))
     if ext in ('.tif', '.tiff'):
         arr = _read_tiff_array(image_path)
         return arr.shape[1], arr.shape[0]

@@ -22,8 +22,12 @@ struct StatusResponse {
     eqmod_connected: bool,
     is_running: bool,
     mount_status: String,
+    /// Mount position as the driver reports it: equator of date (RA hours, Dec degrees).
     mount_ra: f64,
     mount_dec: f64,
+    /// The same position in J2000, the frame of `/goto` and of the atlas.
+    mount_ra_j2000: f64,
+    mount_dec_j2000: f64,
     pier_side: String,
     hour_angle: Option<f64>,
     /// Estimated minutes until the meridian flip triggers (null when no flip is configured).
@@ -157,6 +161,11 @@ pub async fn handle_status(data: web::Data<AppState>) -> impl Responder {
             )
         }
     };
+    let (mount_ra_j2000, mount_dec_j2000) = if eqmod_connected {
+        crate::epoch::mount_to_j2000(mount_ra, mount_dec)
+    } else {
+        (0.0, 0.0)
+    };
     let is_running = data.is_running.load(Ordering::Relaxed);
     let phd2_status = data.phd2.status().await;
     let last_solve_rotation_deg = *data.last_solve_rotation_deg.read().await;
@@ -173,6 +182,8 @@ pub async fn handle_status(data: web::Data<AppState>) -> impl Responder {
         mount_status,
         mount_ra,
         mount_dec,
+        mount_ra_j2000,
+        mount_dec_j2000,
         pier_side,
         hour_angle,
         time_to_flip_minutes,

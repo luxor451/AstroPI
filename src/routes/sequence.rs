@@ -276,6 +276,8 @@ pub async fn handle_start_sequence(
                             let loc = data_clone.location.lock().await;
                             loc.longitude
                         };
+                        // The flip re-slew goes straight to the mount: equator of date.
+                        let (ra, dec) = crate::epoch::j2000_to_mount(ra, dec);
                         Some(MeridianFlipConfig {
                             longitude_deg: longitude,
                             target_ra_h: ra,
@@ -391,6 +393,8 @@ pub async fn handle_start_sequence(
             let msg = "Sequence complete!".to_string();
             println!("{}", msg);
             let _ = data_clone.event_sender.send(msg);
+        } else if !is_paused {
+            let _ = data_clone.event_sender.send("Sequence stopped before the end.".to_string());
         }
 
         {

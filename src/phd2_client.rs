@@ -52,6 +52,15 @@ pub struct Phd2Status {
     pub star_y: Option<f64>,
     /// Live calibration progress (PHD2 `Calibrating` events), `None` when not calibrating.
     pub calibration: Option<CalibrationProgress>,
+    /// PHD2 lock position (`LockPositionSet`), guide camera pixels.
+    pub lock_x: Option<f64>,
+    pub lock_y: Option<f64>,
+    /// Full guide frame size in pixels, learned from the last `/guider/frame`.
+    pub frame_width: u32,
+    pub frame_height: u32,
+    /// Stars PHD2 guides on (primary first), read from its debug log by `/guider/status`.
+    #[serde(default)]
+    pub guide_stars: Vec<crate::phd2_config::GuideStar>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -83,6 +92,11 @@ impl Default for Phd2Status {
             star_x: None,
             star_y: None,
             calibration: None,
+            lock_x: None,
+            lock_y: None,
+            frame_width: 0,
+            frame_height: 0,
+            guide_stars: Vec::new(),
         }
     }
 }
@@ -135,6 +149,13 @@ impl Phd2Client {
     /// Return a snapshot of the current PHD2 status and guide error history.
     pub async fn status(&self) -> Phd2Status {
         self.inner.status.read().await.clone()
+    }
+
+    /// Remember the full guide frame size (for drawing star markers over the preview).
+    pub async fn set_frame_size(&self, width: u32, height: u32) {
+        let mut st = self.inner.status.write().await;
+        st.frame_width = width;
+        st.frame_height = height;
     }
 
     /// Whether the TCP connection to PHD2's JSON-RPC server is active.
@@ -212,6 +233,38 @@ impl Phd2Client {
         let mut st = self.inner.status.write().await;
         st.equipment_connected = connected;
         Ok(())
+    }
+
+    /// Set the RA and Dec guide-algorithm aggressiveness (percent, 0–100).
+    ///
+    /// PHD2 names the parameter per algorithm (`aggression` for Hysteresis and
+    /// ResistSwitch, which take a 0–1 fraction; percent-scaled names on others),
+    /// so the name is looked up on each axis and the scale taken from its
+    /// current value. Axes whose algorithm has no aggressiveness are skipped.
+    /// PHD2 stores the new values in its profile.
+    pub async fn set_aggressiveness(&self, ra_pct: f64, dec_pct: f64) -> Result<String, String> {
+        let mut applied = Vec::new();
+        for (axis, pct) in [("ra", ra_pct), ("dec", dec_pct)] {
+            let pct = pct.clamp(0.0, 100.0);
+            let names = self.call("get_algo_param_names", json!({ "axis": axis })).await?;
+            let Some(name) = aggressiveness_param(&names) else {
+                continue;
+            };
+            let current = self
+                .call("get_algo_param", json!({ "axis": axis, "name": name }))
+                .await?
+                .as_f64()
+                .unwrap_or(0.0);
+            let value = aggressiveness_value(&name, current, pct);
+            self.call("set_algo_param", json!({ "axis": axis, "name": name, "value": value }))
+                .await?;
+            applied.push(format!("{} {pct:.0}%", axis.to_uppercase()));
+        }
+        Ok(if applied.is_empty() {
+            "PHD2 guide algorithms have no aggressiveness setting".to_string()
+        } else {
+            format!("PHD2 aggressiveness set: {}", applied.join(", "))
+        })
     }
 
     pub async fn start_loop(&self) -> Result<(), String> {
@@ -624,6 +677,16 @@ impl Phd2Client {
                 st.star_x = val.get("X").and_then(|v| v.as_f64());
                 st.star_y = val.get("Y").and_then(|v| v.as_f64());
             }
+            "LockPositionSet" => {
+                let mut st = self.inner.status.write().await;
+                st.lock_x = val.get("X").and_then(|v| v.as_f64());
+                st.lock_y = val.get("Y").and_then(|v| v.as_f64());
+            }
+            "LockPositionLost" => {
+                let mut st = self.inner.status.write().await;
+                st.lock_x = None;
+                st.lock_y = None;
+            }
             "StarLost" => {
                 let reason = val
                     .get("Status")
@@ -697,6 +760,16 @@ impl Phd2Client {
                 st.last_snr = snr;
                 st.last_hfd = hfd;
                 st.last_star_mass = star_mass;
+                // Current primary star position = lock position + camera offset.
+                if let (Some(lx), Some(ly), Some(dx), Some(dy)) = (
+                    st.lock_x,
+                    st.lock_y,
+                    val.get("dx").and_then(|v| v.as_f64()),
+                    val.get("dy").and_then(|v| v.as_f64()),
+                ) {
+                    st.star_x = Some(lx + dx);
+                    st.star_y = Some(ly + dy);
+                }
                 st.app_state = "Guiding".to_string();
                 st.last_error = None;
             }
@@ -717,5 +790,37 @@ impl Phd2Client {
             }
             _ => {}
         }
+    }
+}
+
+/// The aggressiveness parameter in a `get_algo_param_names` reply, if any.
+fn aggressiveness_param(names: &Value) -> Option<String> {
+    names
+        .as_array()?
+        .iter()
+        .filter_map(|n| n.as_str())
+        .find(|n| n.to_ascii_lowercase().contains("aggress"))
+        .map(str::to_string)
+}
+
+/// Value to send for `pct` percent: a 0–1 fraction for `aggression` (and any
+/// parameter currently at or below 1), the percent itself otherwise.
+fn aggressiveness_value(name: &str, current: f64, pct: f64) -> f64 {
+    if name.eq_ignore_ascii_case("aggression") || current <= 1.0 {
+        pct / 100.0
+    } else {
+        pct
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn aggressiveness_param_and_scale() {
+        let names = serde_json::json!(["minMove", "hysteresis", "aggression"]);
+        assert_eq!(super::aggressiveness_param(&names).as_deref(), Some("aggression"));
+        assert_eq!(super::aggressiveness_param(&serde_json::json!(["minMove"])), None);
+        assert!((super::aggressiveness_value("aggression", 0.7, 55.0) - 0.55).abs() < 1e-9);
+        assert!((super::aggressiveness_value("AggressivenessFactor", 80.0, 55.0) - 55.0).abs() < 1e-9);
     }
 }
