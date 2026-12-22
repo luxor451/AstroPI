@@ -116,6 +116,8 @@ pub struct SequenceOptions {
     #[serde(deserialize_with = "deserialize_u32_or_string")]
     pub recenter_every: u32,
     pub custom_suffix: String,
+    /// Stack the Light frames as they come. Takes effect at once, also mid-sequence.
+    pub live_stack: bool,
 }
 
 impl Default for SequenceOptions {
@@ -128,6 +130,7 @@ impl Default for SequenceOptions {
             subfolder: String::new(),
             recenter_every: 0,
             custom_suffix: String::new(),
+            live_stack: false,
         }
     }
 }
@@ -245,6 +248,7 @@ pub struct AppState {
     pub indi_fifo_path: PathBuf,
     pub event_sender: broadcast::Sender<String>,
     pub is_running: Arc<AtomicBool>,
+    pub live_stack: crate::live_stack::LiveStack,
     pub location: Mutex<Location>,
     pub indi_server_process: Mutex<Option<std::process::Child>>,
     pub camera_settings: Mutex<CameraGlobalSettings>,

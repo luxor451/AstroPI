@@ -163,6 +163,7 @@ pub async fn update_settings(
     if let Some(ref so) = payload.sequence_options {
         let mut opts = data.sequence_options.lock().await;
         *opts = so.clone();
+        data.live_stack.set_enabled(so.live_stack);
     }
     if let Some(ref gs) = payload.guide_settings {
         let mut guide = data.guide_settings.lock().await;

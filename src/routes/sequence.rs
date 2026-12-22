@@ -353,6 +353,7 @@ pub async fn handle_start_sequence(
                 Some(&data_clone.phd2),
                 Some(&guide_settings),
                 Some(&data_clone.last_solve_rotation_deg),
+                Some(&data_clone.live_stack),
             )
             .await
             .map_err(|e| e.to_string());
@@ -409,6 +410,7 @@ pub async fn handle_start_sequence(
 
         progress_tracker.abort();
         data_clone.is_running.store(false, Ordering::Relaxed);
+        data_clone.live_stack.finish();
 
         {
             let mut afc = data_clone.active_flip_config.lock().await;
@@ -436,6 +438,7 @@ pub async fn handle_start_sequence(
             }
 
             if payload.shutdown_after.unwrap_or(false) {
+                data_clone.live_stack.finish_and_wait(std::time::Duration::from_secs(180)).await;
                 let _ = data_clone
                     .event_sender
                     .send("Shutting down after sequence...".to_string());

@@ -38,6 +38,7 @@ struct StatusResponse {
     guide_rms_ra: f64,
     guide_rms_dec: f64,
     last_solve_rotation_deg: Option<f64>,
+    live_stack: crate::live_stack::LiveStackStatus,
 }
 
 #[get("/ping")]
@@ -193,6 +194,7 @@ pub async fn handle_status(data: web::Data<AppState>) -> impl Responder {
         guide_rms_ra: phd2_status.rms_ra_arcsec,
         guide_rms_dec: phd2_status.rms_dec_arcsec,
         last_solve_rotation_deg,
+        live_stack: data.live_stack.status(),
     })
 }
 

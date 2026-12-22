@@ -18,6 +18,7 @@ use crate::astrometry_solver::{find_raw_tools, raw_to_jpeg_fast, solve_with_astr
 use crate::camera::AstroCamera;
 use crate::goto_closed_loop::goto_closed_loop;
 use crate::indi_camera::{CaptureRequest, FrameType};
+use crate::live_stack::{LightFrame, LiveStack};
 use crate::phd2_client::Phd2Client;
 use crate::state::GuideSettings;
 use eqmod_communication::IndiClient;
@@ -423,6 +424,7 @@ pub async fn run_sequence(
     phd2: Option<&Phd2Client>,
     guide_settings: Option<&GuideSettings>,
     last_solve_rotation: Option<&tokio::sync::RwLock<Option<f64>>>,
+    live_stack: Option<&LiveStack>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Initial message handled by caller to ensure immediate feedback
     // println!("Starting sequence (resuming from {})...", resume_from_idx);
@@ -790,6 +792,7 @@ pub async fn run_sequence(
                 let camera_model_bg = camera_model.to_string();
                 let custom_suffix_bg = custom_suffix.to_string();
                 let item_id_bg = item.id.clone();
+                let live_stack_bg = live_stack.filter(|_| matches!(item.item_type, SequenceType::Light)).cloned();
                 let frame_type_bg = frame_type.fits_imagetyp().to_string();
                 let item_type_bg = match item.item_type {
                     SequenceType::Light => "Light",
@@ -843,6 +846,17 @@ pub async fn run_sequence(
                                 }
                             }
 
+                            let stack_light = |path: &Path| {
+                                if let Some(live) = &live_stack_bg {
+                                    live.light_saved(LightFrame {
+                                        path: path.to_path_buf(),
+                                        target: target_bg.clone(),
+                                        date: date_bg.clone(),
+                                        exposure_s: exp_bg,
+                                    });
+                                }
+                            };
+
                             let script_path = find_raw_tools();
                             let script_str = script_path.to_str().unwrap_or("scripts/raw_tools.py");
                             let ra_str = ra_bg.map(|v| format!("{v:.6}")).unwrap_or_default();
@@ -887,6 +901,8 @@ pub async fn run_sequence(
                                     ),
                                     Err(e) => eprintln!("raw_tools.py spawn error: {e}"),
                                 }
+                                // The pixels are good even if the header could not be completed.
+                                stack_light(&new_path);
                             } else {
                                 // Auto-convert DSLR RAW → 16-bit Bayer FITS with mount metadata for Siril
                                 let fits_path = new_path.with_extension("fits");
@@ -913,6 +929,7 @@ pub async fn run_sequence(
                                                 .unwrap_or_default()
                                                 .to_string_lossy();
                                             let _ = sender_bg.send(format!("FITS saved: {stem}"));
+                                            stack_light(&fits_path);
                                             // Delete the RAW — only the FITS is kept.
                                             if let Err(e) = std::fs::remove_file(&new_path) {
                                                 eprintln!(

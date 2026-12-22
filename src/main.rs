@@ -4,6 +4,7 @@ mod capture_solve;
 mod epoch;
 mod goto_closed_loop;
 mod indi_camera;
+mod live_stack;
 mod mount_config;
 mod phd2_client;
 mod phd2_config;
@@ -23,6 +24,7 @@ use state::{
     AppState, BackendSequenceState, GuideSettings, Location, SequenceOptions,
 };
 
+use live_stack::{get_stack_preview, LiveStack};
 use routes::camera::{
     get_camera_info, get_sequence_preview, get_snap_preview, handle_camera_cooler,
     handle_connect_camera, handle_disconnect_camera, handle_start_camera_driver,
@@ -176,6 +178,7 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    let is_running = Arc::new(AtomicBool::new(false));
     let state = web::Data::new(AppState {
         indi_client: RwLock::new(indi_client),
         mount_settings: RwLock::new(mount_settings),
@@ -184,7 +187,8 @@ async fn main() -> std::io::Result<()> {
         active_indi_camera_driver: Mutex::new(active_indi_driver),
         indi_fifo_path,
         event_sender: tx,
-        is_running: Arc::new(AtomicBool::new(false)),
+        live_stack: LiveStack::start(is_running.clone()),
+        is_running,
         location: Mutex::new(Location {
             latitude: 0.0,
             longitude: 0.0,
@@ -226,6 +230,7 @@ async fn main() -> std::io::Result<()> {
             .service(handle_connect_camera)
             .service(handle_disconnect_camera)
             .service(get_sequence_preview)
+            .service(get_stack_preview)
             .service(get_snap_preview)
             .service(list_camera_drivers)
             .service(list_indi_camera_devices)
